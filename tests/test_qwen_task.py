@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "qwen-subagent" / "scripts" / "qwen_task.py"
@@ -142,8 +143,15 @@ class Base(unittest.TestCase):
         self.bin = self.tmp / "bin"             # fake qwen goes here, first on PATH
         for d in (self.home, self.qhome, self.bin):
             d.mkdir(parents=True)
-        (self.bin / "qwen").write_text(FAKE_QWEN.replace("@PYTHON@", sys.executable))
-        (self.bin / "qwen").chmod(0o755)
+        if os.name == "nt":
+            # A .cmd launcher, as Qwen Code installs on Windows; qwen_task.py reads it
+            # and starts the script itself.
+            (self.bin / "qwen.py").write_text(FAKE_QWEN.replace("@PYTHON@", sys.executable))
+            (self.bin / "qwen.cmd").write_text(
+                f'@echo off\r\n"{sys.executable}" "{self.bin / "qwen.py"}" %*\r\n')
+        else:
+            (self.bin / "qwen").write_text(FAKE_QWEN.replace("@PYTHON@", sys.executable))
+            (self.bin / "qwen").chmod(0o755)
         self.write_settings(DEFAULT_SETTINGS)
         self.bg_procs = []   # background qwen_task.py runs, cleaned up in tearDown
         self.bg_files = []   # their stdout files
@@ -164,7 +172,7 @@ class Base(unittest.TestCase):
         # Anything the fake wrote a pid for that is still alive must go too.
         for pf in self.pidfiles:
             try:
-                os.kill(int(Path(pf).read_text()), signal.SIGKILL)
+                os.kill(int(Path(pf).read_text()), getattr(signal, "SIGKILL", signal.SIGTERM))
             except (OSError, ValueError):
                 pass
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -187,7 +195,7 @@ class Base(unittest.TestCase):
         p = subprocess.run(
             ["git", "-c", "user.name=Test User", "-c", "user.email=test@example.com",
              *map(str, args)],
-            cwd=str(cwd), capture_output=True, text=True)
+            cwd=str(cwd), capture_output=True, text=True, encoding="utf-8")
         if check and p.returncode:
             self.fail(f"git {args} failed in {cwd}: {p.stderr}")
         return p.stdout
@@ -212,7 +220,7 @@ class Base(unittest.TestCase):
         """Run qwen_task.py in this repo (or `repo`) and wait for it."""
         p = subprocess.run(
             [sys.executable, str(SCRIPT), "--repo", str(repo or self.repo), *map(str, args)],
-            env=self.env(**fake_env), capture_output=True, text=True, timeout=timeout)
+            env=self.env(**fake_env), capture_output=True, text=True, encoding="utf-8", timeout=timeout)
         return p
 
     def start_task(self, name, **fake_env):
@@ -239,6 +247,11 @@ class Base(unittest.TestCase):
     def task_path(self, name):
         matches = [p for p in self.home.glob(f"*/{name}") if (p / "task.json").is_file()]
         return matches[0] if matches else None
+
+    @staticmethod
+    def is_link(path):
+        """A symlink, or on Windows the junction --link makes for a folder."""
+        return path.is_symlink() or getattr(os.lstat(path), "st_reparse_tag", 0) == 0xA0000003
 
     @staticmethod
     def field(output, label):
@@ -496,7 +509,9 @@ class QwenTaskE2ETest(Base):
 
     def test_allow_refuses_broad_commands(self):
         self.init_repo({"README.md": "# repo\n"})
-        for i, command in enumerate(("bash", "python3", "npm test && rm x")):
+        # Windows finds bash.exe for bash and CMD for cmd, so those are just as broad.
+        for i, command in enumerate(("bash", "python3", "npm test && rm x", "python.exe",
+                                     "bash.exe", "CMD")):
             with self.subTest(allow=command):
                 name = f"bad{i}"
                 p = self.task("run", "--name", name, "--brief", self.brief(),
@@ -538,9 +553,10 @@ class QwenTaskE2ETest(Base):
             td = self.task_path("ro1")
             copied = td / "worktree" / ".cache" / "mod"
             self.assertTrue(copied.is_dir())
-            self.assertEqual(stat.S_IMODE(copied.stat().st_mode), 0o555,
-                             "the copy lost its read-only folder; the test proves nothing")
-            self.assertTrue((td / "worktree" / "vendor").is_symlink())
+            if os.name != "nt":  # Windows has no read-only folders, only read-only files
+                self.assertEqual(stat.S_IMODE(copied.stat().st_mode), 0o555,
+                                 "the copy lost its read-only folder; the test proves nothing")
+            self.assertTrue(self.is_link(td / "worktree" / "vendor"))
 
             p = self.task("clean", "ro1")
             self.assertEqual(p.returncode, 0, p.stderr)
@@ -551,7 +567,8 @@ class QwenTaskE2ETest(Base):
             # Only the copy was made writable and deleted, not the user's own folders.
             for folder in (mod, vendor):
                 self.assertEqual((folder / "f").read_text(), "mine")
-                self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o555, folder)
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o555, folder)
         finally:
             for folder in (mod, vendor):
                 folder.chmod(0o755)
@@ -595,7 +612,7 @@ class QwenTaskE2ETest(Base):
                 self.assertIn("FINISHED", p.stdout)
                 td = self.task_path(name)
                 self.assertIsNotNone(td, f"the task folder {name} was not created")
-                self.assertTrue((td / "worktree" / "vendor").is_symlink())
+                self.assertTrue(self.is_link(td / "worktree" / "vendor"))
                 patch = (td / "changes.patch").read_text()
                 self.assertIn("edited by worker", patch)
                 self.assertNotIn("vendor", patch)
@@ -831,6 +848,12 @@ class QwenTaskE2ETest(Base):
 
     @staticmethod
     def alive(pid):
+        if os.name == "nt":  # there signal 0 is Ctrl-C, not a probe; use the script's own
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("qwen_task", SCRIPT)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module.windows_alive(pid)
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -839,6 +862,212 @@ class QwenTaskE2ETest(Base):
             return True
         return True
 
+    def test_link_is_readable_in_the_worktree_and_clean_leaves_its_target(self):
+        # On Windows the link is a junction, and removing the worktree must not delete
+        # through it into the user's checkout.
+        self.init_repo({".gitignore": "deps/\n", "a.txt": "a\n"})
+        (self.repo / "deps").mkdir()
+        (self.repo / "deps" / "lib.txt").write_text("library\n")
+        seen = self.tmp / "seen.txt"
+        p = self.task("run", "--name", "lk", "--brief", self.brief(), "--link", "deps",
+                      FAKE_READ="deps/lib.txt", FAKE_SEEN=seen)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(json.loads(seen.read_text().splitlines()[0])["content"], "library\n")
+        self.assertNotIn("deps", Path(self.field(p.stdout, "patch")).read_text())
+
+        p = self.task("clean", "--result", "rejected", "lk")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((self.repo / "deps" / "lib.txt").read_text(), "library\n")
+        self.assertIsNone(self.task_path("lk"))
+
+    def test_stop_during_a_check_too_short_to_notice_it_still_stops(self):
+        # The check asks to stop and ends at once, before wait() looks for the request.
+        self.init_repo({"a.txt": "a\n"})
+        log = self.tmp / "sq.log"
+        p = self.task("run", "--name", "sq", "--brief", self.brief(),
+                      "--check", "quick=touch ../stop-requested", FAKE_LOG=log)
+        self.assertEqual(p.returncode, 130, p.stdout + p.stderr)
+        task = json.loads((self.task_path("sq") / "task.json").read_text())
+        self.assertEqual(task["exit_code"], "stopped")
+        self.assertFalse(log.exists(), "the worker started after the stop request")
+
+    def test_brief_on_stdin_keeps_its_characters(self):
+        self.init_repo({"a.txt": "a\n"})
+        brief = "Rename caf\u00e9 to \u65e5\u672c \u2014 carefully.\n"
+        p = subprocess.run(
+            [sys.executable, str(SCRIPT), "--repo", str(self.repo),
+             "run", "--name", "u8", "--brief", "-"],
+            input=brief.encode("utf-8"), env=self.env(), capture_output=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        sent = (self.task_path("u8") / "round-1.brief.md").read_text(encoding="utf-8")
+        self.assertTrue(sent.startswith(brief), sent)
+
+    @unittest.skipIf(os.name == "nt", "a tracked symlink needs Developer Mode on Windows")
+    def test_cleaning_up_never_deletes_the_users_own_link(self):
+        # The repo tracks vendor -> shared, and shared/pkg is the user's own symlink, so
+        # vendor/pkg is there already and --link makes nothing. Nothing may remove it.
+        shared = self.tmp / "shared"
+        (shared / "real").mkdir(parents=True)
+        (shared / "pkg").symlink_to(shared / "real")
+        self.init_repo({"a.txt": "a\n"})
+        (self.repo / "vendor").symlink_to(shared)
+        self.git(self.repo, "add", "vendor")
+        self.git(self.repo, "commit", "-q", "-m", "vendor")
+        p = self.task("run", "--name", "ul", "--brief", self.brief(),
+                      "--link", "vendor/pkg", "--check", "t=false")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("checks fail already", p.stderr)
+        self.assertTrue((shared / "pkg").is_symlink())
+
+    def test_check_scripts_have_unix_line_endings(self):
+        self.init_repo({"a.txt": "a\n"})
+        p = self.task("run", "--name", "le", "--brief", self.brief(), "--check", "ok=true")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        script = self.task_path("le") / "worktree" / ".qwen-task" / "ok"
+        self.assertNotIn(b"\r", script.read_bytes())
+
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_on_windows_the_worker_gets_git_bash_as_its_shell(self):
+        self.init_repo({"a.txt": "a\n"})
+        seen = self.tmp / "env.json"
+        p = self.task("run", "--name", "gb", "--brief", self.brief(), FAKE_ENV_FILE=seen)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        env = {k.upper(): v for k, v in json.loads(seen.read_text()).items()}
+        self.assertTrue(env["MSYSTEM"].startswith(("MINGW", "MSYS")), env["MSYSTEM"])
+        first = env["PATH"].split(os.pathsep)[0]
+        self.assertTrue((Path(first) / "bash.exe").is_file(), first)
+        self.assertNotIn("system32", first.lower())
+
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_on_windows_stop_on_a_task_waiting_for_a_slot_ends_it(self):
+        self.write_settings({"model": {"name": "here"}, "modelProviders": {"openai": [
+            {"id": "here", "baseUrl": "http://localhost:1/v1"}]}})
+        self.init_repo({"a.txt": "a\n"})
+        release = self.tmp / "release"
+        pid1 = self.tmp / "pid1"
+        self.pidfiles.append(pid1)
+        first, _ = self.start_task("w1", FAKE_BEHAVIOR="hold", FAKE_RELEASE=release,
+                                   FAKE_PID=pid1)
+        self.wait_for(pid1.exists, what="the first worker to start")
+        second, out = self.start_task("w2")
+        self.wait_for(lambda: self.task_path("w2") and json.loads(
+            (self.task_path("w2") / "task.json").read_text()).get("waiting"),
+            what="the second task to wait for the slot")
+        p = self.task("stop", "w2")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(second.wait(30), 130)
+        task = json.loads((self.task_path("w2") / "task.json").read_text())
+        self.assertEqual(task["exit_code"], "stopped")
+        release.write_text("")
+        self.assertEqual(first.wait(60), 0)
+
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_on_windows_the_worker_ends_when_qwen_task_is_killed(self):
+        self.init_repo({"a.txt": "a\n"})
+        pidfile = self.tmp / "kq.pid"
+        self.pidfiles.append(pidfile)
+        proc, _ = self.start_task("kq", FAKE_PID=pidfile, FAKE_BEHAVIOR="hold",
+                                  FAKE_RELEASE=self.tmp / "never-released")
+        self.wait_for(lambda: pidfile.exists() and pidfile.read_text(),
+                      what="the worker to start")
+        worker = int(pidfile.read_text())
+        proc.kill()  # this process alone, as a crash or Task Manager would end it
+        proc.wait(30)
+        self.wait_for(lambda: not self.alive(worker), timeout=15,
+                      what="the worker to end with qwen_task.py")
+        p = self.task("stop", "kq")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("had already ended", p.stderr)
+        self.assertNotIn("stopped;", p.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_on_windows_a_link_from_the_drive_root_is_refused(self):
+        # \Users\... starts at the root of the current drive, not at the repo, though
+        # Windows doesn't call it absolute.
+        self.init_repo({"a.txt": "a\n"})
+        rooted = str(self.tmp)[2:]  # without its drive letter
+        self.assertTrue((self.repo / rooted).exists())
+        p = self.task("run", "--name", "rt", "--brief", self.brief(), "--link", rooted)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("relative to the repo root", p.stderr)
+        self.assertIsNone(self.task_path("rt"))
+
+
+@unittest.skipUnless(os.name == "nt", "Windows only")
+class WindowsLauncherTest(unittest.TestCase):
+    """How qwen_task.py finds the program behind a qwen.cmd launcher."""
+
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("qwen_task", SCRIPT)
+        self.q = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.q)
+        self.tmp = Path(tempfile.mkdtemp(prefix="qwt-launcher-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_npm_shim_with_node_beside_it(self):
+        cli = self.tmp / "node_modules" / "@qwen-code" / "qwen-code" / "cli.js"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("")
+        (self.tmp / "node.exe").write_text("")
+        shim = self.tmp / "qwen.cmd"
+        shim.write_text(
+            '@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\n'
+            'SETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST "%dp0%\\node.exe" (\r\n'
+            '  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n  SET "_prog=node"\r\n'
+            '  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\n'
+            'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  '
+            '"%dp0%\\node_modules\\@qwen-code\\qwen-code\\cli.js" %*\r\n')
+        argv, env = self.q.windows_launcher(shim)
+        self.assertEqual(Path(argv[0]).resolve(), (self.tmp / "node.exe").resolve())
+        self.assertEqual(Path(argv[1]).resolve(), cli.resolve())
+
+    def test_standalone_launcher_that_calls_a_second_cmd(self):
+        inner = self.tmp / "qwen-code" / "bin" / "qwen.cmd"
+        inner.parent.mkdir(parents=True)
+        inner.write_text('@echo off\r\nsetlocal\r\nset "ROOT=%~dp0.."\r\n'
+                         'set "QWEN_CODE_LAUNCHER_PATH=%ROOT%\\bin\\qwen.cmd"\r\n'
+                         '"%ROOT%\\node\\node.exe" "%ROOT%\\lib\\cli-entry.js" %*\r\n'
+                         'exit /b %ERRORLEVEL%\r\n')
+        node = self.tmp / "qwen-code" / "node" / "node.exe"
+        node.parent.mkdir()
+        node.write_text("")
+        outer = self.tmp / "qwen.cmd"
+        outer.write_text(f'@echo off\r\ncall "{inner}" %*\r\n')
+        argv, env = self.q.windows_launcher(outer)
+        self.assertEqual(Path(argv[0]).resolve(), node.resolve())
+        self.assertEqual(Path(argv[1]).resolve(),
+                         (self.tmp / "qwen-code" / "lib" / "cli-entry.js").resolve())
+        self.assertEqual(Path(env["QWEN_CODE_LAUNCHER_PATH"]).resolve(), inner.resolve())
+
+    def test_pnpm_launcher_that_calls_node_without_quotes(self):
+        cli = self.tmp / "global" / "5" / "node_modules" / "@qwen-code" / "qwen-code" / "cli.js"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("")
+        node = self.tmp / "nodejs" / "node.exe"
+        node.parent.mkdir()
+        node.write_text("")
+        shim = self.tmp / "qwen.cmd"
+        shim.write_text(
+            '@SETLOCAL\r\n@IF NOT DEFINED NODE_PATH (\r\n  @SET "NODE_PATH=%~dp0\\global"\r\n)\r\n'
+            '@IF EXIST "%~dp0\\node.exe" (\r\n'
+            '  "%~dp0\\node.exe"  "%~dp0\\global\\5\\node_modules\\@qwen-code\\qwen-code\\cli.js" %*\r\n'
+            ') ELSE (\r\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n'
+            '  node  "%~dp0\\global\\5\\node_modules\\@qwen-code\\qwen-code\\cli.js" %*\r\n)\r\n')
+        path = f"{node.parent}{os.pathsep}{os.environ['PATH']}"
+        with unittest.mock.patch.dict(os.environ, {"PATH": path}):
+            argv, env = self.q.windows_launcher(shim)
+        self.assertEqual(Path(argv[0]).resolve(), node.resolve())
+        self.assertEqual(Path(argv[1]).resolve(), cli.resolve())
+
+    def test_a_launcher_it_cannot_read_is_an_error(self):
+        odd = self.tmp / "qwen.cmd"
+        odd.write_text("@echo off\r\nsomething-else %*\r\n")
+        with self.assertRaises(SystemExit):
+            self.q.windows_launcher(odd)
+
+
+class QwenTaskModelsTest(Base):
     def test_models_says_that_the_aws_tunnel_is_not_local(self):
         # Port 1 refuses connections, so the result doesn't depend on this computer.
         self.init_repo({"a.txt": "a\n"})

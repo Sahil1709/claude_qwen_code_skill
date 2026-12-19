@@ -20,10 +20,12 @@ reviews its patch before it is applied to your checkout.
 
 ## What you need
 
-- Linux or macOS: the scripts watch processes through `/proc` on Linux and `ps` on macOS,
-  and use file locks for the queue.
+- Linux, macOS, or Windows 10 or 11 (see [Windows](#windows)): the scripts watch processes
+  through `/proc` on Linux, `ps` on macOS and the Windows API on Windows, and use file locks
+  for the queue.
 - Python 3.9 or later; standard library only.
-- git: tasks run in git worktrees, so your project must be a git repository.
+- git: tasks run in git worktrees, so your project must be a git repository. On Windows,
+  Git for Windows, whose Git Bash runs the checks.
 - Claude Code.
 - The `qwen` command on PATH with at least one model configured — local (such as LM Studio)
   or hosted. If your computer can't run one, you can [rent a GPU on AWS](#optional-no-gpu-rent-one-on-aws).
@@ -38,8 +40,30 @@ git clone https://github.com/nrstott/claude_qwen_code_skill.git
 ln -s /full/path/to/claude_qwen_code_skill/qwen-subagent ~/.claude/skills/qwen-subagent
 ```
 
+On Windows, in cmd.exe, a junction does the same and needs no administrator rights:
+
+```bat
+mklink /J "%USERPROFILE%\.claude\skills\qwen-subagent" "C:\full\path\to\claude_qwen_code_skill\qwen-subagent"
+```
+
 The link keeps that absolute path: move or delete the clone and Claude Code can no longer
 find the skill. Create the link again after moving it.
+
+### Windows
+
+The scripts run natively on Windows; nothing needs WSL. What differs:
+
+- Run them with `python` (or `py`), not `python3`, which is often the Microsoft Store stub.
+- Checks are bash commands, as on Linux, run by Git Bash. Qwen's own shell commands run
+  there too: the script points Qwen Code at Git Bash, so the worker runs the checks
+  exactly as on Linux. Windows paths work in a check, such as `.venv/Scripts/python -m pytest`.
+- `--link` makes a junction for a folder, since symlinks need Developer Mode. `clean`
+  removes the junction before the worktree, so it never deletes into your checkout.
+- `qwen` may be a `.cmd` launcher, from the standalone installer or npm. The script starts
+  the Node script behind it directly, because cmd.exe would mangle the worker's instructions.
+- The worker and the checks run in a job object, so if `qwen_task.py` itself is killed
+  mid-run they end with it, and its slot in the queue frees at once. On Linux and macOS the
+  worker keeps its slot and runs on.
 
 ## Use
 
@@ -239,6 +263,10 @@ them from the repository root:
 ```bash
 python3 -m unittest discover -s tests
 ```
+
+On Windows, run `python -m unittest discover -s tests` instead. A few tests are skipped
+there, each saying why: the scripts in the AWS template run only on the Linux machine, and
+Windows has no SIGHUP, catchable SIGTERM or POSIX file modes.
 
 ## License
 

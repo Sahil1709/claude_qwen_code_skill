@@ -20,22 +20,32 @@ before and after the worker.
 
 Workers take turns on a model server: across all sessions and repos, only --limit of
 them use it at once (1 by default for a local server) and the rest wait.
+
+Runs on Linux, and natively on Windows with Git for Windows: there the checks and the
+worker's shell commands run in Git Bash, so the same check commands work on both.
 Standard library only.
 """
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
 import urllib.request
 from pathlib import Path
+
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    import ctypes
+    import msvcrt
+else:
+    import fcntl
 
 HOME = Path(os.environ.get("QWEN_SUBAGENT_HOME", Path.home() / ".cache" / "qwen-subagent"))
 # Linux has /proc for watching processes; macOS has neither it nor GNU cp's --reflink.
@@ -60,7 +70,8 @@ CLOUD_PORT = int(os.environ.get("QWEN_CLOUD_PORT", 18434))  # qwen_cloud.py's tu
 MAX_READING = 80  # tool calls before the first edit; a good 9-file change needed 55
 LONG_REPLY, MAX_LOST = 20_000, 2  # stop once this many replies this long were thrown away
 TOO_BROAD = {"*", "bash", "sh", "zsh", "fish", "env", "sudo", "xargs", "eval",
-             "exec", "python", "python3", "node", "perl", "ruby"}
+             "exec", "python", "python3", "node", "perl", "ruby",
+             "cmd", "powershell", "pwsh", "wsl", "py"}  # compared without case or .exe
 EXIT_MEANING = {41: "authentication failed", 42: "invalid input",
                 44: "sandbox error", 52: "invalid Qwen settings",
                 53: "turn limit reached",
@@ -85,10 +96,281 @@ def git(cwd, *args, env=None, check=True):
 
 def repo_root(path):
     p = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=path,
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding="utf-8")
     if p.returncode:
         die(f"{path} is not in a git repository; tasks need one for isolation")
     return Path(p.stdout.strip())
+
+
+# Where Windows differs. On Linux each of these does what the code did before.
+
+STOP_FILE = "stop-requested"  # `stop` on Windows, which has no SIGTERM to deliver
+LOCK_OFFSET = 1 << 20  # Windows locks a byte range: one far from the text in the file
+
+
+def git_bash():
+    """Git for Windows' bash.exe, which runs the checks and the worker's commands."""
+    roots = []
+    p = subprocess.run(["git", "--exec-path"], capture_output=True, text=True,
+                       encoding="utf-8")
+    if p.returncode == 0 and p.stdout.strip():
+        roots.append(Path(p.stdout.strip()).parents[2])  # <root>/mingw64/libexec/git-core
+    if exe := shutil.which("git"):
+        roots.append(Path(exe).resolve().parents[1])  # <root>/cmd/git.exe
+    for root in roots:
+        for bash in (root / "bin" / "bash.exe", root / "usr" / "bin" / "bash.exe"):
+            if bash.is_file():
+                return bash
+    die("Git Bash was not found next to git; install Git for Windows, which includes it")
+
+
+def shell_env(env):
+    """The environment for the checks and the worker.
+
+    On Windows, Qwen Code runs shell commands in Git Bash when MSYSTEM says it is in
+    one, and otherwise in cmd.exe, which can't run the check scripts. Its bash is the
+    first bash.exe on PATH, and System32's is WSL, so Git's goes first."""
+    if not WINDOWS:
+        return env
+    bash = git_bash()
+    msystem = env.get("MSYSTEM") or ""
+    return {**env, "MSYSTEM": msystem if msystem.startswith(("MINGW", "MSYS")) else "MINGW64",
+            "PATH": f"{bash.parent}{os.pathsep}{env.get('PATH', '')}"}
+
+
+def check_argv(name):
+    script = f"./{CHECK_DIR}/{name}"
+    return [str(git_bash()), script] if WINDOWS else [script]
+
+
+def detached():
+    """Popen arguments giving a child its own process group, to stop it as a whole."""
+    if WINDOWS:
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+JOBS = {}  # Windows: pid of a child from start() -> its job object
+
+
+def start(cmd, **kw):
+    """subprocess.Popen(cmd, **kw) in a group of its own, so kill_group can end it all.
+
+    On Windows the child also goes into a job object that ends with this program: a
+    worker or a check must not outlive qwen_task.py, and taskkill misses processes whose
+    parent has already exited, which Git Bash and npm leave behind. Anything the child
+    starts joins the job, apart from what it starts in its first instant, before it is
+    added; taskkill is still tried for those."""
+    p = subprocess.Popen(cmd, **detached(), **kw)
+    if WINDOWS:
+        with contextlib.suppress(OSError):
+            JOBS[p.pid] = windows_job(p._handle)
+    return p
+
+
+def windows_job(process):
+    """A job that ends every process in it when its last handle closes, holding this one."""
+    class Basic(ctypes.Structure):
+        _fields_ = [("user_time", ctypes.c_int64), ("job_time", ctypes.c_int64),
+                    ("flags", ctypes.c_uint32), ("min_ws", ctypes.c_size_t),
+                    ("max_ws", ctypes.c_size_t), ("processes", ctypes.c_uint32),
+                    ("affinity", ctypes.c_size_t), ("priority", ctypes.c_uint32),
+                    ("scheduling", ctypes.c_uint32)]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [("basic", Basic), ("io", ctypes.c_uint64 * 6),
+                    ("limits", ctypes.c_size_t * 4)]
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateJobObjectW.restype = ctypes.c_void_p
+    k.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    k.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                                          ctypes.c_uint32]
+    k.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    job = k.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    info = Extended()
+    info.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not (k.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+            and k.AssignProcessToJobObject(job, int(process))):
+        error = ctypes.get_last_error()
+        k.CloseHandle(job)
+        raise ctypes.WinError(error)
+    return job
+
+
+KILL = getattr(signal, "SIGKILL", signal.SIGTERM)  # Windows has no SIGKILL; it always kills
+
+
+def kill_group(pid, sig):
+    """Stop a child from start(), and everything it started. The group may have exited
+    already: macOS then refuses with PermissionError, rather than ProcessLookupError,
+    while its leader is a zombie."""
+    if WINDOWS:  # no groups to signal: end the job, and the process tree for stragglers
+        if job := JOBS.pop(pid, None):
+            k = ctypes.WinDLL("kernel32")
+            k.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            k.CloseHandle.argtypes = [ctypes.c_void_p]
+            k.TerminateJobObject(job, 1)
+            k.CloseHandle(job)
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+        return
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def windows_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype = ctypes.c_void_p
+    k.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    k.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ctypes.get_last_error() == 5  # access denied: it exists, but isn't ours
+    try:
+        code = ctypes.c_ulong()
+        return bool(k.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259
+    finally:
+        k.CloseHandle(h)
+
+
+def try_lock(f):
+    """Take a slot's lock without waiting; False when another worker holds it."""
+    if WINDOWS:
+        f.seek(LOCK_OFFSET)
+        try:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def unlock(f):
+    if WINDOWS:
+        f.seek(LOCK_OFFSET)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def link_in(dst, target):
+    """Make dst point at target. Windows allows symlinks only in Developer Mode, so
+    there a directory gets a junction, and a file a symlink or else a copy. Either way
+    the worker may not edit it, and it is left out of the patch."""
+    if not WINDOWS:
+        dst.symlink_to(target)
+    elif target.is_dir():
+        import _winapi
+        _winapi.CreateJunction(str(target), str(dst))
+    else:
+        try:
+            dst.symlink_to(target)
+        except OSError:
+            shutil.copy2(target, dst)
+
+
+def is_junction(path):
+    try:
+        return getattr(os.lstat(path), "st_reparse_tag", 0) == stat.IO_REPARSE_TAG_MOUNT_POINT
+    except OSError:
+        return False
+
+
+def remove_links(worktree, made):
+    """Take out the links link_in made before the worktree goes, so nothing deletes
+    through them. Only those: a path that was already there, such as one reached through
+    a symlink the repository tracks, is the user's own, even when it is a link."""
+    for p in made:
+        dst = worktree / p
+        if WINDOWS and is_junction(dst):
+            os.rmdir(dst)  # removes the junction, never what it points at
+        elif dst.is_symlink():
+            dst.unlink()
+
+
+def windows_launcher(path, depth=0):
+    """[program, script] that a .cmd launcher such as qwen.cmd runs.
+
+    A batch file reparses its arguments, which mangles the worker's rules (newlines,
+    quotes, %), so the script is started directly. This reads the line that passes on
+    %*: the standalone installer's (node.exe, cli-entry.js, through a second .cmd), npm's
+    shim ("%_prog%", which is node.exe beside it or else node on PATH) and pnpm's (node.exe
+    beside it if there is one, else a bare node)."""
+    if depth > 3:
+        die(f"cannot work out how {path} starts Qwen Code")
+    text = path.read_text(encoding="utf-8", errors="replace")
+    names = {"dp0": str(path.parent) + "\\"}
+
+    def expand(s):
+        s = s.replace("%~dp0", str(path.parent) + "\\")
+        return re.sub(r"%(\w+)%", lambda m: names.get(m[1].lower(), os.environ.get(m[1], m[0])), s)
+
+    env = {}
+    for name, value in re.findall(r'(?im)^\s*set\s+"?(\w+)=([^"\r\n]*)"?\s*$', text):
+        names[name.lower()] = expand(value)
+        if name.upper().startswith("QWEN"):
+            env[name] = names[name.lower()]
+    for line in text.splitlines():
+        if "%*" not in line:
+            continue
+        # Words of the line, quoted or not; a leading @ only hides the echo.
+        words = [expand(q or w.lstrip("@")) for q, w in re.findall(r'"([^"]+)"|(\S+)', line)]
+        if nested := [w for w in words if w.lower().endswith((".cmd", ".bat"))]:
+            argv, inner = windows_launcher(Path(nested[0]), depth + 1)
+            return argv, {**env, **inner}
+        at = next((i for i, w in enumerate(words)
+                   if w.lower().endswith((".js", ".mjs", ".cjs", ".py"))), 0)
+        if at:  # the program is the word before the script
+            program = words[at - 1]
+            if not Path(program).is_file():
+                name = Path(program).name
+                beside = path.parent / (name if Path(name).suffix else name + ".exe")
+                program = str(beside) if beside.is_file() else shutil.which(name)
+            if program:
+                return [program, words[at]], env
+    die(f"cannot work out how {path} starts Qwen Code")
+
+
+def qwen_argv():
+    """The command that starts Qwen Code, and anything its launcher sets."""
+    if not WINDOWS:
+        return ["qwen"], {}
+    exe = shutil.which("qwen")
+    if not exe:
+        die("the qwen command is not on PATH")
+    if Path(exe).suffix.lower() in (".cmd", ".bat"):
+        return windows_launcher(Path(exe))
+    return [exe], {}
+
+
+def stop_requested(td):
+    return (td / STOP_FILE).exists()
+
+
+def wait(p, td, seconds):
+    """p.wait(seconds), except that a stop request ends it as Ctrl-C would. Monotonic, as
+    p.wait is: time the computer spends asleep doesn't count."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return p.wait(min(1, max(0, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                raise
+            if stop_requested(td):
+                raise KeyboardInterrupt from None
 
 
 def task_dir(repo, name):
@@ -114,19 +396,31 @@ def project_of(repo):
 def remember_project(td, repo):
     """Which project a task folder's group belongs to, so qwen_stats can group tasks."""
     try:
-        known = json.loads((HOME / "projects.json").read_text())
+        known = json.loads((HOME / "projects.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         known = {}
     known[td.parent.name] = project_of(repo)
     HOME.mkdir(parents=True, exist_ok=True)
     tmp = HOME / f"projects.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(known))
-    tmp.replace(HOME / "projects.json")
+    tmp.write_text(json.dumps(known), encoding="utf-8")
+    replace(tmp, HOME / "projects.json")
+
+
+def replace(tmp, dst):
+    """tmp.replace(dst), retried while Windows refuses because another process reads dst."""
+    for attempt in range(100):
+        try:
+            tmp.replace(dst)
+            return
+        except PermissionError:
+            if attempt == 99:
+                raise
+            time.sleep(0.02)
 
 
 def load_profile(repo):
     f = profile_path(repo)
-    p = json.loads(f.read_text()) if f.is_file() else {}
+    p = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else {}
     return {"checks": {}, "copies": [], "links": [], **p}
 
 
@@ -142,7 +436,9 @@ def parse_checks(items):
 
 def check_paths(repo, flag, paths):
     for p in paths:
-        if Path(p).is_absolute() or ".." in Path(p).parts or not (repo / p).exists():
+        # An anchor, not is_absolute: on Windows \shared and C:shared aren't absolute, but
+        # they don't start at the repo either.
+        if Path(p).anchor or ".." in Path(p).parts or not (repo / p).exists():
             die(f"{flag} {p!r} must be an existing path relative to the repo root")
 
 
@@ -151,7 +447,9 @@ def write_checks(td, task):
     d.mkdir(exist_ok=True)
     for name, command in task.get("checks", {}).items():
         f = d / name
-        f.write_text(f"""#!/bin/bash
+        # newline: bash on Windows reads a \r at the end of each line as part of it.
+        with open(f, "w", encoding="utf-8", newline="\n") as out:
+            out.write(f"""#!/bin/bash
 # Runs one check from the top of the worktree. Full output: {CHECK_DIR}/{name}.log
 cd "$(dirname "$0")/.." || exit 1
 log={CHECK_DIR}/{name}.log
@@ -169,21 +467,20 @@ exit $code
 def run_checks(td, task):
     results = {}
     for name in task.get("checks", {}):
-        start = time.time()
-        p = subprocess.Popen([f"./{CHECK_DIR}/{name}"], cwd=td / "worktree",
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True,
-                             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+        began = time.time()
+        p = start(check_argv(name), cwd=td / "worktree",
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                  env=shell_env({**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}))
         try:
-            code = p.wait(task["minutes"] * 60)
+            code = wait(p, td, task["minutes"] * 60)
         except subprocess.TimeoutExpired:
-            kill_group(p.pid, signal.SIGKILL)
+            kill_group(p.pid, KILL)
             p.wait()
             code = "timed out"
         except KeyboardInterrupt:
-            kill_group(p.pid, signal.SIGKILL)
+            kill_group(p.pid, KILL)
             raise
-        results[name] = {"code": code, "seconds": round(time.time() - start)}
+        results[name] = {"code": code, "seconds": round(time.time() - began)}
     return results
 
 
@@ -206,6 +503,11 @@ def effort_file(worktree):
     if f.resolve() != worktree.resolve() / EFFORT_FILE:
         die(f"cannot set the effort: {EFFORT_FILE} is reached through a link, so this would "
             "change the original file; leave out --effort or the link")
+    if f.parent.exists() and not f.parent.is_dir():
+        # Git on Windows checks a tracked symlink out as a file holding its target.
+        die(f"cannot set the effort: {f.parent.name} is a file in the repository, not a "
+            "folder (on Windows, git checks a tracked symlink out as a file, so it may be "
+            "reached through a link elsewhere); leave out --effort")
     return f
 
 
@@ -219,7 +521,7 @@ def write_effort(td, task):
     except (ValueError, AttributeError, TypeError):
         die(f"cannot set the effort: the repo's {EFFORT_FILE} is not plain JSON settings")
     f.parent.mkdir(exist_ok=True)
-    f.write_text(json.dumps(s, indent=2))
+    f.write_text(json.dumps(s, indent=2), encoding="utf-8")
 
 
 def leave_out(path):
@@ -264,7 +566,8 @@ def allow_rules(commands):
     rules = []
     for c in commands:
         c = c.strip().removesuffix("*").strip()
-        if not c or c in TOO_BROAD or re.search(r"[;&|<>`$()\n*]", c):
+        # Windows finds bash.exe for `bash`, and CMD for `cmd`.
+        if not c or c.lower().removesuffix(".exe") in TOO_BROAD or re.search(r"[;&|<>`$()\n*]", c):
             die(f"--allow {c!r} is too broad or is not a plain command prefix")
         rules += [f"Bash({c})", f"Bash({c} *)"]
     return rules
@@ -359,6 +662,8 @@ def alive(pid):
     """Whether the process runs; one that has exited but isn't collected yet does not."""
     if not pid:
         return False
+    if WINDOWS:
+        return windows_alive(pid)
     if HAS_PROC:
         try:
             return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] not in "ZX"
@@ -384,15 +689,6 @@ def alive(pid):
     return True
 
 
-def kill_group(pid, sig):
-    """Signal a process group that may have exited already: macOS then refuses with
-    PermissionError, rather than ProcessLookupError, while its leader is a zombie."""
-    try:
-        os.killpg(pid, sig)
-    except (ProcessLookupError, PermissionError):
-        pass
-
-
 def make_writable(path):
     """Add the owner's write and search bits to a folder and every folder below it (Go's
     module cache has read-only ones). Folders only, and never a symlink: those point at
@@ -416,13 +712,37 @@ def remove_path(path):
     if not path.exists():
         return
     make_writable(path)
-    shutil.rmtree(path)
+    if not WINDOWS:
+        shutil.rmtree(path)
+    elif sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=writable_and_retry)
+    else:
+        shutil.rmtree(path, onerror=writable_and_retry)
+
+
+def writable_and_retry(func, path, _exc):
+    """rmtree's error handler on Windows, where a read-only file can't be deleted."""
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
 
 
 def copy_in(src, dst):
     """Copy an ignored path into the worktree, copy-on-write where the filesystem has it
     so a big cache costs little. A cache that can't be copied whole is left out, with a
     warning: a missing cache only costs speed, a partial one can break the build."""
+    if WINDOWS:
+        # A locked file, a path too long, or a symlink without Developer Mode all fail.
+        try:
+            if src.is_dir():
+                shutil.copytree(src, dst, symlinks=True)
+            else:
+                shutil.copy2(src, dst)
+            return
+        except OSError as e:  # shutil.Error, from copytree, is one too
+            remove_path(dst)
+            print(f"warning: could not copy {src} into the worktree, so the worker goes "
+                  f"without it: {e}", file=sys.stderr)
+            return
     if IS_MAC:
         # macOS cp clones with -c (APFS) and fails where it can't; then copy plainly.
         if subprocess.run(["cp", "-ac", str(src), str(dst)], capture_output=True).returncode == 0:
@@ -442,17 +762,20 @@ def load(td):
     f = td / "task.json"
     if not f.is_file():
         die(f"no task here: {td}")
-    return json.loads(f.read_text())
+    return json.loads(f.read_text(encoding="utf-8"))
 
 
 def save(td, task):
-    (td / "task.json").write_text(json.dumps(task, indent=2))
+    """Write task.json whole, so that report, queue or stop never read half of it."""
+    tmp = td / f"task.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(task, indent=2), encoding="utf-8")
+    replace(tmp, td / "task.json")
 
 
 def settings():
     f = Path(os.environ.get("QWEN_HOME", Path.home() / ".qwen")) / "settings.json"
     try:
-        return json.loads(f.read_text())
+        return json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         die(f"cannot read {f}: {e}")
 
@@ -470,7 +793,7 @@ def server_url(model=None):
 def server_limit(url):
     """How many workers may use this server at once; 0 means no limit."""
     f = HOME / "limits.json"
-    limits = json.loads(f.read_text()) if f.is_file() else {}
+    limits = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else {}
     own_hardware = re.match(r"https?://(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|"
                             r"[^/:]+\.local\b)", url)
     return limits.get(url, 1 if own_hardware else 0)
@@ -486,30 +809,32 @@ def model_slot(td, task):
 
     The slots are file locks, so the system frees them if a session dies. Yields the
     descriptors to pass to the worker: a worker that outlives us still holds its slot.
+    Windows can't hand a lock to a child; there the worker ends with us instead (start()
+    puts it in a job object), and the slot is freed with both.
     """
     url = server_url(task.get("model"))
     while limit := server_limit(url):  # read each time, so a new limit applies to waiters
         for i in range(limit):
             path = slot_file(url, i)
             path.parent.mkdir(parents=True, exist_ok=True)
-            f = path.open("a+")
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+            f = path.open("a+", encoding="utf-8")
+            if not try_lock(f):
                 f.close()
                 continue
             try:
                 f.truncate(0)
                 f.write(str(td))
                 f.flush()
-                yield (f.fileno(),)
+                yield () if WINDOWS else (f.fileno(),)
             finally:
-                fcntl.flock(f, fcntl.LOCK_UN)
+                unlock(f)
                 f.close()
             return
         if not task.get("waiting"):
             task["waiting"] = True
             save(td, task)
+        if stop_requested(td):
+            raise KeyboardInterrupt
         time.sleep(2)
     yield ()
 
@@ -520,6 +845,8 @@ def execute(td, task, brief, resume=False):
                 seconds=None, after={}, cut_off=None)
     save(td, task)
     try:
+        if stop_requested(td):  # during a check too short for wait() to notice
+            raise KeyboardInterrupt
         with model_slot(td, task) as fds:
             task.update(waiting=False, phase="worker")
             code = run_worker(td, task, brief, resume, fds)
@@ -541,10 +868,11 @@ def run_worker(td, task, brief, resume, fds):
         write_effort(td, task)
     n = task["rounds"] = task.get("rounds", 0) + 1
     log, err = td / f"round-{n}.jsonl", td / f"round-{n}.stderr"
-    (td / f"round-{n}.brief.md").write_text(brief)
+    (td / f"round-{n}.brief.md").write_text(brief, encoding="utf-8")
     # Not auto-edit: that mode also approves writes outside the worktree. In default
     # mode only the rules below are approved, and headless runs refuse the rest.
-    cmd = ["qwen", "--approval-mode", "default", "--output-format", "stream-json",
+    qwen, launcher_env = qwen_argv()
+    cmd = [*qwen, "--approval-mode", "default", "--output-format", "stream-json",
            "--include-partial-messages",  # so report can show a long reply as it grows
            "--max-wall-time", f"{task['minutes']}m",
            "--max-session-turns", str(task["max_turns"]),
@@ -557,8 +885,10 @@ def run_worker(td, task, brief, resume, fds):
            "--allowed-tools", "Edit(./**)", *allow_rules(
                task["allow"] + [f"./{CHECK_DIR}/{n}" for n in task.get("checks", {})]),
            # Linked paths resolve outside the worktree, where reads need a rule too.
+           # An absolute path starts with //: //home/me/repo, or //C:/Users/me/repo.
            *[f"Read({root}/{p}{tail})" for p in task["links"]
-             for root in (".", f"/{task['repo']}") for tail in ("", "/**")]]
+             for root in (".", "//" + Path(task["repo"]).as_posix().lstrip("/"))
+             for tail in ("", "/**")]]
     if task.get("model"):
         cmd += ["--model", task["model"]]
     if resume:
@@ -568,23 +898,29 @@ def run_worker(td, task, brief, resume, fds):
 
     task.update(state="running", pid=os.getpid(), after={}, cut_off=None)
     save(td, task)
-    start = time.time()
+    if stop_requested(td):  # the last moment before the worker would start
+        raise KeyboardInterrupt
+    began = time.time()
     with log.open("wb") as out, err.open("wb") as errf:
         # The brief goes in on stdin: list-valued flags swallow positional prompts.
-        p = subprocess.Popen(cmd, cwd=td / "worktree", stdin=subprocess.PIPE, stdout=out,
-                             stderr=errf, start_new_session=True, pass_fds=fds,
-                             # Qwen cuts a reply after 15 minutes and starts it over. Our own
-                             # limits should decide, unless the user has set this themselves.
-                             env={"QWEN_STREAM_MAX_LIFETIME_MS": str(task["minutes"] * 60_000),
-                                  **os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+        p = start(cmd, cwd=td / "worktree", stdin=subprocess.PIPE, stdout=out,
+                  stderr=errf, pass_fds=fds,
+                  # Qwen cuts a reply after 15 minutes and starts it over. Our own
+                  # limits should decide, unless the user has set this themselves.
+                  env=shell_env({"QWEN_STREAM_MAX_LIFETIME_MS":
+                                 str(task["minutes"] * 60_000), **launcher_env,
+                                 **os.environ, "PYTHONDONTWRITEBYTECODE": "1"}))
         reply = LiveReply(log)
         try:
-            p.stdin.write(("Task:\n" + brief).encode())
-            p.stdin.close()
+            # A worker that has exited already refuses the brief: BrokenPipeError, or on
+            # Windows a plain OSError. Its exit code then says what happened.
+            with contextlib.suppress(OSError):
+                p.stdin.write(("Task:\n" + brief).encode())
+                p.stdin.close()
             # Qwen enforces its own limit; this is the backstop if it hangs on exit.
-            deadline = start + task["minutes"] * 60 + 90
+            deadline = time.monotonic() + task["minutes"] * 60 + 90  # sleep doesn't count
             while p.poll() is None:
-                if time.time() > deadline:
+                if time.monotonic() > deadline:
                     raise subprocess.TimeoutExpired(cmd, task["minutes"] * 60)
                 if reply.update() > task.get("max_reply", MAX_REPLY):
                     raise RunawayReply
@@ -593,6 +929,8 @@ def run_worker(td, task, brief, resume, fds):
                 limit = task.get("max_reading", MAX_READING)
                 if limit and not reply.edited and reply.calls >= limit:
                     raise OnlyReading
+                if stop_requested(td):
+                    raise KeyboardInterrupt
                 time.sleep(1)
             code = p.returncode
         except (subprocess.TimeoutExpired, KeyboardInterrupt, RunawayReply, OnlyReading,
@@ -604,12 +942,12 @@ def run_worker(td, task, brief, resume, fds):
             try:
                 p.wait(10)
             except subprocess.TimeoutExpired:
-                kill_group(p.pid, signal.SIGKILL)
+                kill_group(p.pid, KILL)
                 p.wait()
             code = {subprocess.TimeoutExpired: 55, KeyboardInterrupt: "stopped",
                     RunawayReply: "runaway", OnlyReading: "reading",
                     LostReplies: "lost"}.get(type(e), p.returncode)
-    task.update(exit_code=code, seconds=round(time.time() - start))
+    task.update(exit_code=code, seconds=round(time.time() - began))
     for e in events(log):
         if e.get("session_id"):
             task["session_id"] = e["session_id"]
@@ -621,7 +959,7 @@ def run_worker(td, task, brief, resume, fds):
 def events(log):
     if not log.is_file():
         return
-    for line in log.read_text(errors="replace").splitlines():
+    for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             e = json.loads(line)
         except ValueError:
@@ -680,7 +1018,8 @@ def report(td):
     patch = td / "changes.patch"
     patch.write_bytes(git(wt, "diff", "--binary", "--no-ext-diff", "--no-textconv",
                           task["base"], tree))
-    stat = git(wt, "diff", "--stat", "--no-ext-diff", task["base"], tree).decode().rstrip()
+    stat = git(wt, "diff", "--stat", "--no-ext-diff", task["base"], tree).decode(
+        errors="replace").rstrip()
 
     running = task["state"] == "running"
     if running and not alive(task["pid"]):
@@ -747,12 +1086,14 @@ def report(td):
     print(f"\nworker's last message:\n{((final or {}).get('result') or text or '(none)')[:4000]}")
     stderr = td / f"round-{n}.stderr"
     if not running and code != 0 and stderr.is_file():
-        print(f"\nstderr:\n{stderr.read_text(errors='replace')[-1500:]}")
+        print(f"\nstderr:\n{stderr.read_text(encoding='utf-8', errors='replace')[-1500:]}")
     return 0 if status.startswith(("FINISHED", "RUNNING", "WAITING")) else 1
 
 
-def remove_task(repo, td):
-    """Delete a finished task's worktree and its folder."""
+def remove_task(repo, td, made_links):
+    """Delete a finished task's worktree and its folder. The links go first, so that
+    nothing below walks or deletes through a junction into the user's own files."""
+    remove_links(td / "worktree", made_links)
     if (td / "worktree").is_dir():
         make_writable(td / "worktree")  # git refuses to delete read-only folders
     git(repo, "worktree", "remove", "--force", str(td / "worktree"))
@@ -762,6 +1103,8 @@ def remove_task(repo, td):
 def cmd_run(a, repo):
     if not shutil.which("qwen"):
         die("the qwen command is not on PATH")
+    if WINDOWS:
+        qwen_argv(), git_bash()  # fail now rather than after the baseline checks
     brief = read_brief(a.brief)
     allow_rules(a.allow)
     td = task_dir(repo, a.name)
@@ -797,12 +1140,15 @@ def cmd_run(a, repo):
         if not dst.exists():
             dst.parent.mkdir(parents=True, exist_ok=True)
             copy_in(repo / path, dst)
+    made = []  # only these are removed again; anything else that was there is the user's
     for link in links:
         dst = td / "worktree" / link
         if not dst.exists():
             dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.symlink_to(repo / link)
-    task = dict(repo=str(repo), base=base, allow=a.allow, links=links, model=a.model,
+            link_in(dst, repo / link)
+            made.append(link)
+    task = dict(repo=str(repo), base=base, allow=a.allow, links=links, made_links=made,
+                model=a.model,
                 minutes=a.minutes, max_turns=a.max_turns, max_reply=a.max_reply, effort=a.effort,
                 max_reading=a.max_reading, checks=checks,
                 state="running", pid=os.getpid())
@@ -819,9 +1165,10 @@ def cmd_run(a, repo):
             if bad:
                 tails = "".join(
                     f"\n--- {n}: {describe(x)}   [{checks[n]}]\n"
-                    + (td / "worktree" / CHECK_DIR / f"{n}.log").read_text(errors="replace")[-1500:]
+                    + (td / "worktree" / CHECK_DIR / f"{n}.log").read_text(
+                        encoding="utf-8", errors="replace")[-1500:]
                     for n, x in bad.items())
-                remove_task(repo, td)
+                remove_task(repo, td, made)
                 die("the worker was not started, because these checks fail already. Fix the "
                     "code or the command, or pass --expect-fail NAME if the task is to make "
                     f"it pass.{tails}")
@@ -843,7 +1190,7 @@ def cmd_setup(a, repo):
     f = profile_path(repo)
     if a.check or a.copy or a.link or a.remove:
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps(profile, indent=2))
+        f.write_text(json.dumps(profile, indent=2), encoding="utf-8")
     print(f"profile for this repo and its worktrees: {f}")
     for name, command in profile["checks"].items():
         print(f"  check {name}: {command}")
@@ -867,7 +1214,11 @@ def cmd_resume(a, repo):
     if a.max_reading is not None:
         task["max_reading"] = a.max_reading
     task["max_reply"] = a.max_reply or task.get("max_reply", MAX_REPLY)
-    execute(td, task, read_brief(a.brief), resume=True)
+    brief = read_brief(a.brief)
+    # Left by an earlier `stop`. Removed before execute() says it runs, since `stop`
+    # refuses a task that doesn't, so no new request can be lost here.
+    (td / STOP_FILE).unlink(missing_ok=True)
+    execute(td, task, brief, resume=True)
     return report(td)
 
 
@@ -876,8 +1227,18 @@ def cmd_stop(a, repo):
     task = load(td)
     if task["state"] != "running":
         die("the task is not running")
-    with contextlib.suppress(ProcessLookupError):
-        os.kill(task["pid"], signal.SIGTERM)
+    if not alive(task["pid"]):
+        # Its qwen_task.py was killed before it could record that. On Windows the job
+        # object ended the worker with it.
+        die("the task's own process had already ended, so there was nothing to stop; its "
+            "worktree is kept, so you can report, resume or clean")
+    if WINDOWS:
+        # A signal there would end the script at once, leaving the worker running and
+        # the task unrecorded. Instead the script sees this file and stops in turn.
+        (td / STOP_FILE).write_text("", encoding="utf-8")
+    else:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(task["pid"], signal.SIGTERM)
     deadline = time.time() + 30
     while alive(task["pid"]):
         if time.time() > deadline:
@@ -904,7 +1265,7 @@ def work_stats(td, task):
 def record_work(td, task, result):
     """One line per cleaned task in work.jsonl, so qwen_stats can say what became of it."""
     try:
-        known = json.loads((HOME / "projects.json").read_text())
+        known = json.loads((HOME / "projects.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         known = {}
     repo = Path(task["repo"])
@@ -913,7 +1274,7 @@ def record_work(td, task, result):
     entry = {"ts": int(time.time()), "group": td.parent.name, "task": td.name,
              "project": project, "result": result, "rounds": task.get("rounds", 0),
              "files": files, "added": added, "removed": removed}
-    with (HOME / "work.jsonl").open("a") as f:
+    with (HOME / "work.jsonl").open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
 
 
@@ -923,7 +1284,11 @@ def cmd_clean(a, repo):
     if task["state"] == "running" and alive(task["pid"]):
         die("the task is still running")
     record_work(td, task, a.result)
-    remove_task(repo, td)
+    # A task from before made_links was kept: its junctions were made by link_in, since
+    # git never makes one; its symlinks may be the user's, and nothing follows them.
+    made = task.get("made_links") or [p for p in task["links"]
+                                      if is_junction(td / "worktree" / p)]
+    remove_task(repo, td, made)
     print(f"removed {td}")
 
 
@@ -936,7 +1301,9 @@ def cmd_models(_a, _repo):
             local = re.match(r"https?://(localhost|127\.0\.0\.1)[:/]", url)
             if local and url not in servers:
                 try:
-                    with urllib.request.urlopen(url.rstrip("/") + "/models", timeout=5) as r:
+                    # Not through the system proxy, which Windows doesn't skip for localhost.
+                    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    with direct.open(url.rstrip("/") + "/models", timeout=5) as r:
                         servers[url] = "server up" if r.status == 200 else f"HTTP {r.status}"
                 except OSError as e:
                     servers[url] = f"SERVER NOT RESPONDING ({e})"
@@ -955,13 +1322,13 @@ def cmd_queue(a, _repo):
             die("the limit must be 0 (none) or more")
         HOME.mkdir(parents=True, exist_ok=True)
         f = HOME / "limits.json"
-        limits = json.loads(f.read_text()) if f.is_file() else {}
-        f.write_text(json.dumps({**limits, url: a.limit}, indent=2))
+        limits = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else {}
+        f.write_text(json.dumps({**limits, url: a.limit}, indent=2), encoding="utf-8")
     limit = server_limit(url)
     print(f"{url or 'the default server'}: "
           + (f"at most {limit} worker(s) at once" if limit else "no limit"))
     for f in sorted(HOME.glob("*/*/task.json")):
-        t = json.loads(f.read_text())
+        t = json.loads(f.read_text(encoding="utf-8"))
         if t.get("state") != "running" or not alive(t.get("pid")):
             continue
         if server_url(t.get("model")) == url:
@@ -971,7 +1338,7 @@ def cmd_queue(a, _repo):
 
 
 def read_brief(path):
-    text = sys.stdin.read() if path == "-" else Path(path).read_text()
+    text = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
     return text if text.strip() else die("the brief is empty")
 
 
@@ -982,6 +1349,11 @@ def interrupt(*_):
 def main():
     # So that stopping this program also stops the worker it started.
     signal.signal(signal.SIGTERM, interrupt)
+    if WINDOWS:  # pipes are in the ANSI code page there, which can't carry every reply
+        for stream in (sys.stdout, sys.stderr):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        if sys.stdin:
+            sys.stdin.reconfigure(encoding="utf-8")  # for --brief -
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", default=".", help="any path inside the repo (default: .)")
