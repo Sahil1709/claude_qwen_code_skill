@@ -38,6 +38,9 @@ import urllib.request
 from pathlib import Path
 
 HOME = Path(os.environ.get("QWEN_SUBAGENT_HOME", Path.home() / ".cache" / "qwen-subagent"))
+# Linux has /proc for watching processes; macOS has neither it nor GNU cp's --reflink.
+HAS_PROC = Path("/proc/self/stat").exists()
+IS_MAC = sys.platform == "darwin"
 CORE_TOOLS = ["read_file", "write_file", "edit", "grep_search", "glob",
               "list_directory", "run_shell_command"]
 # Tools Qwen registers even when --core-tools is given. Removing them saves
@@ -174,11 +177,11 @@ def run_checks(td, task):
         try:
             code = p.wait(task["minutes"] * 60)
         except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)
+            kill_group(p.pid, signal.SIGKILL)
             p.wait()
             code = "timed out"
         except KeyboardInterrupt:
-            os.killpg(p.pid, signal.SIGKILL)
+            kill_group(p.pid, signal.SIGKILL)
             raise
         results[name] = {"code": code, "seconds": round(time.time() - start)}
     return results
@@ -331,7 +334,7 @@ def alive(pid):
     """Whether the process runs; one that has exited but isn't collected yet does not."""
     if not pid:
         return False
-    if Path("/proc/self/stat").exists():
+    if HAS_PROC:
         try:
             return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] not in "ZX"
         except OSError:
@@ -339,9 +342,66 @@ def alive(pid):
     try:  # `ps` rather than /proc, which macOS does not have
         p = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
     except OSError:
+        p = None
+    # ps exits 1 with nothing on stderr when there is no such process; anything else
+    # on stderr means ps itself failed.
+    if p is not None and (p.returncode == 0 or not p.stderr.strip()):
+        state = p.stdout.strip()
+        return p.returncode == 0 and bool(state) and state[0] not in "ZX"
+    # ps is setuid on macOS, so a sandbox can refuse to run it. Ask the kernel instead;
+    # that can't tell a zombie from a live process, but a live task must never look dead.
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
         return False
-    state = p.stdout.strip()
-    return p.returncode == 0 and bool(state) and state[0] not in "ZX"
+    except PermissionError:
+        pass
+    return True
+
+
+def kill_group(pid, sig):
+    """Signal a process group that may have exited already: macOS then refuses with
+    PermissionError, rather than ProcessLookupError, while its leader is a zombie."""
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def remove_path(path):
+    """Delete a file, link or folder, read-only folders included (Go's module cache has
+    them); raises rather than leaving part of it behind."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+        return
+    if not path.exists():
+        return
+    path.chmod(path.stat().st_mode | 0o700)
+    for root, dirs, _files in os.walk(path):  # top-down: each folder before its contents
+        for d in dirs:
+            p = Path(root, d)
+            if not p.is_symlink():
+                p.chmod(p.stat().st_mode | 0o700)
+    shutil.rmtree(path)
+
+
+def copy_in(src, dst):
+    """Copy an ignored path into the worktree, copy-on-write where the filesystem has it
+    so a big cache costs little. A cache that can't be copied whole is left out, with a
+    warning: a missing cache only costs speed, a partial one can break the build."""
+    if IS_MAC:
+        # macOS cp clones with -c (APFS) and fails where it can't; then copy plainly.
+        if subprocess.run(["cp", "-ac", str(src), str(dst)], capture_output=True).returncode == 0:
+            return
+        remove_path(dst)
+        cmd = ["cp", "-a", str(src), str(dst)]
+    else:
+        cmd = ["cp", "-a", "--reflink=auto", str(src), str(dst)]
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode:
+        remove_path(dst)
+        print(f"warning: could not copy {src} into the worktree, so the worker goes "
+              f"without it: {p.stderr.strip()}", file=sys.stderr)
 
 
 def load(td):
@@ -506,11 +566,11 @@ def run_worker(td, task, brief, resume, fds):
             # Kept here because Qwen closes the reply off in the log when it is stopped.
             task["cut_off"] = {"kind": reply.kind, "length": len(reply.text),
                                "end": reply.text[-400:]}
-            os.killpg(p.pid, signal.SIGTERM)
+            kill_group(p.pid, signal.SIGTERM)
             try:
                 p.wait(10)
             except subprocess.TimeoutExpired:
-                os.killpg(p.pid, signal.SIGKILL)
+                kill_group(p.pid, signal.SIGKILL)
                 p.wait()
             code = {subprocess.TimeoutExpired: 55, KeyboardInterrupt: "stopped",
                     RunawayReply: "runaway", OnlyReading: "reading",
@@ -687,20 +747,7 @@ def cmd_run(a, repo):
         dst = td / "worktree" / path
         if not dst.exists():
             dst.parent.mkdir(parents=True, exist_ok=True)
-            # Copy-on-write where the filesystem has it, so a big cache costs little.
-            # GNU cp spells it --reflink=auto; macOS cp spells it -c (APFS clones) and
-            # fails where cloning can't be done, so fall back to a plain copy there.
-            src = str(repo / path)
-            if sys.platform == "darwin":
-                if subprocess.run(["cp", "-ac", src, str(dst)],
-                                  capture_output=True).returncode:
-                    if dst.is_dir() and not dst.is_symlink():
-                        shutil.rmtree(dst, ignore_errors=True)
-                    elif dst.exists() or dst.is_symlink():
-                        dst.unlink()
-                    subprocess.run(["cp", "-a", src, str(dst)])
-            else:
-                subprocess.run(["cp", "-a", "--reflink=auto", src, str(dst)])
+            copy_in(repo / path, dst)
     for link in links:
         dst = td / "worktree" / link
         if not dst.exists():

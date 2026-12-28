@@ -1961,11 +1961,17 @@ class ConnectAndLogsTest(Base):
         self.assertIn("The tunnel is open", p.stdout)
 
         # The fake tunnel process records its own call asynchronously; give it a moment.
+        # The saved-tunnel helper wrote the pid file and logged a start-session too, so
+        # wait for this tunnel's own call and pid rather than for the file to exist.
         pidfile = self.tmp / "tunnel-pids"
-        self.wait_for(lambda: pidfile.exists(), what="the tunnel to start")
-        # The saved-tunnel helper logged one start-session too; only this test's counts.
-        starts = [c for c in self.calls() if len(c) > 2 and c[:2] == ["ssm", "start-session"]
-                  and "i-c1" in c]
+
+        def new_tunnel():
+            return [c for c in self.calls() if len(c) > 2
+                    and c[:2] == ["ssm", "start-session"] and "i-c1" in c]
+        self.wait_for(new_tunnel, what="the new tunnel to start")
+        self.wait_for(lambda: pidfile.exists() and len(pidfile.read_text().split()) >= 2,
+                      what="the new tunnel's pid")
+        starts = new_tunnel()
         self.assertEqual(len(starts), 1, self.call_texts())
         argv = starts[0]
         self.assertIn("i-c1", argv)
