@@ -20,7 +20,8 @@ reviews its patch before it is applied to your checkout.
 
 ## What you need
 
-- Linux: the scripts read `/proc` to watch processes and use file locks for the queue.
+- Linux or macOS: the scripts watch processes through `/proc` on Linux and `ps` on macOS,
+  and use file locks for the queue.
 - Python 3.9 or later; standard library only.
 - git: tasks run in git worktrees, so your project must be a git repository.
 - Claude Code.

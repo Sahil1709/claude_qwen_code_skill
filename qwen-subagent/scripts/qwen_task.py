@@ -329,10 +329,19 @@ class LiveReply:
 
 def alive(pid):
     """Whether the process runs; one that has exited but isn't collected yet does not."""
-    try:
-        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] not in "ZX"
+    if not pid:
+        return False
+    if Path("/proc/self/stat").exists():
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] not in "ZX"
+        except OSError:
+            return False
+    try:  # `ps` rather than /proc, which macOS does not have
+        p = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
     except OSError:
         return False
+    state = p.stdout.strip()
+    return p.returncode == 0 and bool(state) and state[0] not in "ZX"
 
 
 def load(td):
@@ -679,7 +688,19 @@ def cmd_run(a, repo):
         if not dst.exists():
             dst.parent.mkdir(parents=True, exist_ok=True)
             # Copy-on-write where the filesystem has it, so a big cache costs little.
-            subprocess.run(["cp", "-a", "--reflink=auto", str(repo / path), str(dst)])
+            # GNU cp spells it --reflink=auto; macOS cp spells it -c (APFS clones) and
+            # fails where cloning can't be done, so fall back to a plain copy there.
+            src = str(repo / path)
+            if sys.platform == "darwin":
+                if subprocess.run(["cp", "-ac", src, str(dst)],
+                                  capture_output=True).returncode:
+                    if dst.is_dir() and not dst.is_symlink():
+                        shutil.rmtree(dst, ignore_errors=True)
+                    elif dst.exists() or dst.is_symlink():
+                        dst.unlink()
+                    subprocess.run(["cp", "-a", src, str(dst)])
+            else:
+                subprocess.run(["cp", "-a", "--reflink=auto", src, str(dst)])
     for link in links:
         dst = td / "worktree" / link
         if not dst.exists():
