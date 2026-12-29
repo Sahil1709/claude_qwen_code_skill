@@ -1,0 +1,216 @@
+"""Tests for the parts of qwen_task.py that differ between Linux and macOS.
+
+They import the script and flip its HAS_PROC and IS_MAC flags, so the macOS branches
+(asking `ps` instead of /proc, copying with `cp -c`) run on Linux too. Fake `ps` and
+`cp` programs, put first on PATH, play the failures: a sandbox that refuses `ps`, and a
+clone that fails partway and leaves read-only folders behind.
+"""
+import importlib.util
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stderr
+from io import StringIO
+from pathlib import Path
+from unittest import mock
+
+SCRIPT = Path(__file__).resolve().parents[1] / "qwen-subagent" / "scripts" / "qwen_task.py"
+spec = importlib.util.spec_from_file_location("qwen_task", SCRIPT)
+qt = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(qt)
+
+REAL_CP = shutil.which("cp")
+
+
+def make_writable(path):
+    for root, dirs, _files in os.walk(path):
+        for d in dirs:
+            p = os.path.join(root, d)
+            if not os.path.islink(p):
+                os.chmod(p, 0o755)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+
+    def tearDown(self):
+        make_writable(self.tmp)
+        shutil.rmtree(self.tmp)
+
+    def fake(self, name, script):
+        f = self.bin / name
+        f.write_text("#!/bin/sh\n" + script)
+        f.chmod(0o755)
+
+    def path_with_fakes(self, keep_system=True):
+        path = str(self.bin) + (os.pathsep + os.environ["PATH"] if keep_system else "")
+        return mock.patch.dict(os.environ, {"PATH": path})
+
+
+class AliveWithoutProc(Base):
+    """alive() as on macOS: no /proc, so it asks ps, or the kernel when ps can't run."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(qt, "HAS_PROC", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.procs = []
+
+    def tearDown(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        super().tearDown()
+
+    def sleeper(self):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.procs.append(p)
+        return p
+
+    def reaped_pid(self):
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        p.wait()
+        return p.pid
+
+    def test_running_process_is_alive(self):
+        self.assertTrue(qt.alive(self.sleeper().pid))
+
+    def test_exited_process_is_not_alive(self):
+        self.assertFalse(qt.alive(self.reaped_pid()))
+
+    def test_zombie_is_not_alive(self):
+        p = self.sleeper()
+        p.kill()  # not waited for, so it stays a zombie
+        deadline = time.time() + 10
+        while qt.alive(p.pid) and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(qt.alive(p.pid))
+
+    def test_no_pid_is_not_alive(self):
+        self.assertFalse(qt.alive(None))
+
+    def test_ps_refused_by_a_sandbox_falls_back_to_the_kernel(self):
+        self.fake("ps", 'echo "ps: Operation not permitted" >&2\nexit 1\n')
+        live = self.sleeper().pid
+        dead = self.reaped_pid()
+        with self.path_with_fakes():
+            self.assertTrue(qt.alive(live))
+            self.assertFalse(qt.alive(dead))
+
+    def test_ps_that_cannot_start_falls_back_to_the_kernel(self):
+        live = self.sleeper().pid
+        dead = self.reaped_pid()
+        with self.path_with_fakes(keep_system=False):  # no ps anywhere on PATH
+            self.assertTrue(qt.alive(live))
+            self.assertFalse(qt.alive(dead))
+
+    def test_process_of_another_user_counts_as_alive(self):
+        self.fake("ps", 'echo "ps: Operation not permitted" >&2\nexit 1\n')
+        with self.path_with_fakes(), \
+                mock.patch.object(qt.os, "kill", side_effect=PermissionError):
+            self.assertTrue(qt.alive(12345))
+
+
+class KillGroup(Base):
+    def test_group_that_is_gone_is_ignored(self):
+        p = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        p.wait()
+        qt.kill_group(p.pid, signal.SIGTERM)  # must not raise
+
+    def test_refusal_for_an_exiting_group_is_ignored(self):
+        # What macOS answers while the group's leader is a zombie.
+        with mock.patch.object(qt.os, "killpg", side_effect=PermissionError):
+            qt.kill_group(12345, signal.SIGKILL)
+
+    def test_running_group_is_signalled(self):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             start_new_session=True)
+        qt.kill_group(p.pid, signal.SIGKILL)
+        self.assertEqual(p.wait(10), -signal.SIGKILL)
+
+
+class CopyIn(Base):
+    """copy_in(): the --copy step, on both platforms."""
+
+    def setUp(self):
+        super().setUp()
+        self.src = self.tmp / "repo" / "cache"
+        (self.src / "pkg" / "mod").mkdir(parents=True)
+        (self.src / "pkg" / "mod" / "a.txt").write_text("a")
+        (self.src / "top.txt").write_text("top")
+        (self.src / "pkg" / "mod").chmod(0o555)  # read-only, as in Go's module cache
+        self.dst = self.tmp / "worktree" / "cache"
+        self.dst.parent.mkdir()
+
+    def files(self, root):
+        return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+
+    def copy(self, mac):
+        err = StringIO()
+        with mock.patch.object(qt, "IS_MAC", mac), redirect_stderr(err):
+            qt.copy_in(self.src, self.dst)
+        return err.getvalue()
+
+    def test_copies_the_tree(self):
+        # GNU cp has no -c and BSD cp has no --reflink, so the fake drops both and
+        # copies plainly, as a working clone would; each branch then runs anywhere.
+        self.fake("cp", 'for a; do shift\n'
+                        '  case "$a" in -ac) set -- "$@" -a;; --reflink=*) ;; *) set -- "$@" "$a";; esac\n'
+                        f'done\nexec {REAL_CP} "$@"\n')
+        for mac in (False, True):
+            with self.subTest(mac=mac):
+                with self.path_with_fakes():
+                    self.assertEqual(self.copy(mac), "")
+                self.assertEqual(self.files(self.dst), self.files(self.src))
+                qt.remove_path(self.dst)
+
+    def test_failed_clone_with_read_only_leftovers_is_replaced_by_a_clean_copy(self):
+        # A clone that fails partway: it leaves a read-only folder in dst and exits 1.
+        self.fake("cp", f'if [ "$1" = -ac ]; then\n'
+                        f'  mkdir -p "$3/pkg/mod" && echo x > "$3/pkg/mod/partial"\n'
+                        f'  chmod 555 "$3/pkg/mod" "$3/pkg"\n'
+                        f'  echo "cp: clonefile failed" >&2; exit 1\n'
+                        f'fi\n'
+                        f'exec {REAL_CP} "$@"\n')
+        with self.path_with_fakes():
+            self.assertEqual(self.copy(mac=True), "")
+        # Not nested as cache/cache/..., and nothing left over from the failed clone.
+        self.assertEqual(self.files(self.dst), self.files(self.src))
+
+    def test_copy_that_fails_is_left_out_with_a_warning(self):
+        for mac in (False, True):
+            with self.subTest(mac=mac):
+                # As with a full disk: part of the tree is written, then cp fails.
+                self.fake("cp", 'eval "dst=\\${$#}"\nmkdir -p "$dst/pkg"\n'
+                                'echo "cp: No space left on device" >&2\nexit 1\n')
+                with self.path_with_fakes():
+                    err = self.copy(mac)
+                self.assertFalse(self.dst.exists())
+                self.assertIn("could not copy", err)
+                self.assertIn("No space left on device", err)
+
+    def test_remove_path_deletes_read_only_folders(self):
+        shutil.copytree(self.src, self.dst, symlinks=True)
+        (self.dst / "pkg").chmod(0o555)
+        qt.remove_path(self.dst)
+        self.assertFalse(self.dst.exists())
+
+    def test_remove_path_does_not_follow_a_link(self):
+        self.dst.symlink_to(self.src)
+        qt.remove_path(self.dst)
+        self.assertFalse(self.dst.is_symlink())
+        self.assertTrue((self.src / "top.txt").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

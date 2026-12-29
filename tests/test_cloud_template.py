@@ -49,6 +49,9 @@ def metrics(processing=0, prompt=100, predicted=50):
             f"llamacpp:prompt_tokens_total {prompt}\nllamacpp:tokens_predicted_total {predicted}\n")
 
 
+@unittest.skipUnless(shutil.which("timeout"),
+                     "needs GNU timeout, as on the Linux machine the timer runs on "
+                     "(on macOS: brew install coreutils)")
 class Watchdog(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
