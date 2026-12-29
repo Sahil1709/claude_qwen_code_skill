@@ -199,9 +199,19 @@ def excluded(task):
     return [*task["links"], CHECK_DIR, *([EFFORT_FILE] if task.get("effort") else [])]
 
 
+def effort_file(worktree):
+    """Where the effort is set. Refuses when a symlink is in the way, from --link or from
+    the repository, since writing would then change the original file."""
+    f = worktree / EFFORT_FILE
+    if f.resolve() != worktree.resolve() / EFFORT_FILE:
+        die(f"cannot set the effort: {EFFORT_FILE} is reached through a link, so this would "
+            "change the original file; leave out --effort or the link")
+    return f
+
+
 def write_effort(td, task):
     """Set how hard the model thinks, for this task only, on top of the project's settings."""
-    f = td / "worktree" / EFFORT_FILE
+    f = effort_file(td / "worktree")
     try:
         s = json.loads(git(td / "worktree", "show", f"{task['base']}:{EFFORT_FILE}",
                            check=False) or "{}")
@@ -212,13 +222,22 @@ def write_effort(td, task):
     f.write_text(json.dumps(s, indent=2))
 
 
+def leave_out(path):
+    """Pathspecs that keep a path, and what is in it, out of `git add`.
+
+    They are patterns because git add fails when a path named literally is also in
+    .gitignore. The backslashes make one that still matches only this name."""
+    p = re.sub(r"[^/]", r"\\\g<0>", Path(path).as_posix())
+    return [f":(exclude,glob){p}", f":(exclude,glob){p}/**"]
+
+
 def snapshot_tree(cwd, index_file, exclude=()):
     """Write the working tree to a git tree without touching the real index."""
     env = {"GIT_INDEX_FILE": str(index_file)}
     index_file.unlink(missing_ok=True)
     if git(cwd, "rev-parse", "-q", "--verify", "HEAD", check=False):
         git(cwd, "read-tree", "HEAD", env=env)
-    git(cwd, "add", "-A", "--", ".", *[f":(exclude){p}" for p in exclude],
+    git(cwd, "add", "-A", "--", ".", *[s for p in exclude for s in leave_out(p)],
         *[f":(exclude,glob){p}" for p in JUNK], env=env)
     tree = git(cwd, "write-tree", env=env).decode().strip()
     index_file.unlink(missing_ok=True)
@@ -754,8 +773,15 @@ def cmd_run(a, repo):
     if unknown := set(a.expect_fail) - set(checks):
         die(f"--expect-fail: no such check: {', '.join(sorted(unknown))}")
     # A saved path can be missing in this particular checkout; that only costs speed.
-    links = list(dict.fromkeys(a.link + [p for p in profile["links"] if (repo / p).exists()]))
-    copies = list(dict.fromkeys(a.copy + [p for p in profile["copies"] if (repo / p).exists()]))
+    # as_posix drops a trailing slash, which would spoil the rules against editing links.
+    saved = lambda key: [p for p in profile[key] if (repo / p).exists()]
+    plain = lambda paths: list(dict.fromkeys(Path(p).as_posix() for p in paths))
+    links, copies = plain(a.link + saved("links")), plain(a.copy + saved("copies"))
+    if a.effort:  # refuse now, before anything is made; effort_file is the backstop
+        for link in links:
+            if Path(EFFORT_FILE).is_relative_to(link):
+                die(f"--effort can't be used while {link} is linked, because it would change "
+                    f"your own {EFFORT_FILE}; leave out one of them")
     td.mkdir(parents=True)
     remember_project(td, repo)
     base = snapshot_commit(repo, td / "index.tmp")
@@ -830,6 +856,8 @@ def cmd_resume(a, repo):
         task["allow"] = list(dict.fromkeys(task["allow"] + a.allow))
     task["minutes"] = a.minutes or task["minutes"]
     task["effort"] = a.effort or task.get("effort")
+    if task["effort"]:
+        effort_file(td / "worktree")  # refuse before the saved task changes
     if a.max_reading is not None:
         task["max_reading"] = a.max_reading
     task["max_reply"] = a.max_reply or task.get("max_reply", MAX_REPLY)
