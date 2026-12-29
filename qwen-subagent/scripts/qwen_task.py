@@ -343,9 +343,9 @@ def alive(pid):
         p = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
     except OSError:
         p = None
-    # ps exits 1 with nothing on stderr when there is no such process; anything else
-    # on stderr means ps itself failed.
-    if p is not None and (p.returncode == 0 or not p.stderr.strip()):
+    # Trust ps only when it answered: exit 0, or 1 with nothing on stderr (no such process).
+    # If it could not start, failed or was killed, the answer is unknown.
+    if p is not None and (p.returncode == 0 or (p.returncode == 1 and not p.stderr.strip())):
         state = p.stdout.strip()
         return p.returncode == 0 and bool(state) and state[0] not in "ZX"
     # ps is setuid on macOS, so a sandbox can refuse to run it. Ask the kernel instead;
@@ -368,6 +368,20 @@ def kill_group(pid, sig):
         pass
 
 
+def make_writable(path):
+    """Add the owner's write and search bits to a folder and every folder below it (Go's
+    module cache has read-only ones). Folders only, and never a symlink: those point at
+    the user's own folders."""
+    if not path.is_dir() or path.is_symlink():
+        return
+    path.chmod(path.stat().st_mode | 0o700)
+    for root, dirs, _files in os.walk(path):  # top-down: each folder before its contents
+        for d in dirs:
+            p = Path(root, d)
+            if not p.is_symlink():
+                p.chmod(p.stat().st_mode | 0o700)
+
+
 def remove_path(path):
     """Delete a file, link or folder, read-only folders included (Go's module cache has
     them); raises rather than leaving part of it behind."""
@@ -376,12 +390,7 @@ def remove_path(path):
         return
     if not path.exists():
         return
-    path.chmod(path.stat().st_mode | 0o700)
-    for root, dirs, _files in os.walk(path):  # top-down: each folder before its contents
-        for d in dirs:
-            p = Path(root, d)
-            if not p.is_symlink():
-                p.chmod(p.stat().st_mode | 0o700)
+    make_writable(path)
     shutil.rmtree(path)
 
 
@@ -717,6 +726,14 @@ def report(td):
     return 0 if status.startswith(("FINISHED", "RUNNING", "WAITING")) else 1
 
 
+def remove_task(repo, td):
+    """Delete a finished task's worktree and its folder."""
+    if (td / "worktree").is_dir():
+        make_writable(td / "worktree")  # git refuses to delete read-only folders
+    git(repo, "worktree", "remove", "--force", str(td / "worktree"))
+    shutil.rmtree(td)
+
+
 def cmd_run(a, repo):
     if not shutil.which("qwen"):
         die("the qwen command is not on PATH")
@@ -772,8 +789,7 @@ def cmd_run(a, repo):
                     f"\n--- {n}: {describe(x)}   [{checks[n]}]\n"
                     + (td / "worktree" / CHECK_DIR / f"{n}.log").read_text(errors="replace")[-1500:]
                     for n, x in bad.items())
-                git(repo, "worktree", "remove", "--force", str(td / "worktree"))
-                shutil.rmtree(td)
+                remove_task(repo, td)
                 die("the worker was not started, because these checks fail already. Fix the "
                     "code or the command, or pass --expect-fail NAME if the task is to make "
                     f"it pass.{tails}")
@@ -873,8 +889,7 @@ def cmd_clean(a, repo):
     if task["state"] == "running" and alive(task["pid"]):
         die("the task is still running")
     record_work(td, task, a.result)
-    git(repo, "worktree", "remove", "--force", str(td / "worktree"))
-    shutil.rmtree(td)
+    remove_task(repo, td)
     print(f"removed {td}")
 
 
