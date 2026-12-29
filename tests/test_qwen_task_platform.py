@@ -9,6 +9,7 @@ import importlib.util
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -114,6 +115,14 @@ class AliveWithoutProc(Base):
             self.assertTrue(qt.alive(live))
             self.assertFalse(qt.alive(dead))
 
+    def test_ps_killed_by_a_signal_falls_back_to_the_kernel(self):
+        self.fake("ps", 'kill -9 $$\n')  # nothing on stdout or stderr, and no answer either
+        live = self.sleeper().pid
+        dead = self.reaped_pid()
+        with self.path_with_fakes():
+            self.assertTrue(qt.alive(live))
+            self.assertFalse(qt.alive(dead))
+
     def test_process_of_another_user_counts_as_alive(self):
         self.fake("ps", 'echo "ps: Operation not permitted" >&2\nexit 1\n')
         with self.path_with_fakes(), \
@@ -210,6 +219,17 @@ class CopyIn(Base):
         qt.remove_path(self.dst)
         self.assertFalse(self.dst.is_symlink())
         self.assertTrue((self.src / "top.txt").exists())
+
+    def test_make_writable_changes_folders_only_and_never_follows_a_link(self):
+        shutil.copytree(self.src, self.dst, symlinks=True)
+        mine = self.src / "pkg" / "mod"  # read-only, so a followed link would show
+        (self.dst / "vendor").symlink_to(mine)  # what --link puts in a worktree
+        (self.dst / "top.txt").chmod(0o444)
+        qt.make_writable(self.dst)
+        qt.make_writable(self.dst / "vendor")
+        self.assertEqual(stat.S_IMODE((self.dst / "pkg" / "mod").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((self.dst / "top.txt").stat().st_mode), 0o444)
+        self.assertEqual(stat.S_IMODE(mine.stat().st_mode), 0o555)
 
 
 if __name__ == "__main__":

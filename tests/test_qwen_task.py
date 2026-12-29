@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -522,6 +523,57 @@ class QwenTaskE2ETest(Base):
         worktrees = [line for line in self.git(self.repo, "worktree", "list").splitlines()
                      if line.strip()]
         self.assertEqual(len(worktrees), 1, f"the worktree survived clean: {worktrees}")
+
+    def test_clean_removes_a_copied_cache_with_read_only_folders(self):
+        self.init_repo({"hello.txt": "hello\n", ".gitignore": ".cache/\nvendor/\n"})
+        mod, vendor = self.repo / ".cache" / "mod", self.repo / "vendor"
+        for folder in (mod, vendor):
+            folder.mkdir(parents=True)
+            (folder / "f").write_text("mine")
+            folder.chmod(0o555)  # as Go's module cache has them
+        try:  # tearDown deletes the repository, so put the folders back before it runs
+            p = self.task("run", "--name", "ro1", "--brief", self.brief(),
+                          "--copy", ".cache", "--link", "vendor")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            td = self.task_path("ro1")
+            copied = td / "worktree" / ".cache" / "mod"
+            self.assertTrue(copied.is_dir())
+            self.assertEqual(stat.S_IMODE(copied.stat().st_mode), 0o555,
+                             "the copy lost its read-only folder; the test proves nothing")
+            self.assertTrue((td / "worktree" / "vendor").is_symlink())
+
+            p = self.task("clean", "ro1")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertFalse(td.exists(), "the task folder survived clean")
+            worktrees = [line for line in self.git(self.repo, "worktree", "list").splitlines()
+                         if line.strip()]
+            self.assertEqual(len(worktrees), 1, f"the worktree survived clean: {worktrees}")
+            # Only the copy was made writable and deleted, not the user's own folders.
+            for folder in (mod, vendor):
+                self.assertEqual((folder / "f").read_text(), "mine")
+                self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o555, folder)
+        finally:
+            for folder in (mod, vendor):
+                folder.chmod(0o755)
+
+    def test_failing_check_removes_a_copied_cache_with_read_only_folders(self):
+        self.init_repo({"hello.txt": "hello\n", ".gitignore": ".cache/\n"})
+        mod = self.repo / ".cache" / "mod"
+        mod.mkdir(parents=True)
+        (mod / "f").write_text("c")
+        mod.chmod(0o555)
+        try:  # tearDown deletes the repository, so put the folder back before it runs
+            p = self.task("run", "--name", "ro2", "--brief", self.brief(),
+                          "--copy", ".cache", "--check", "gate=false")
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("the worker was not started", p.stderr)
+            self.assertIsNone(self.task_path("ro2"), "the task folder survived a stopped run")
+            self.assertEqual(list(self.home.glob("*/ro2")), [])
+            worktrees = [line for line in self.git(self.repo, "worktree", "list").splitlines()
+                         if line.strip()]
+            self.assertEqual(len(worktrees), 1, f"worktree was not removed: {worktrees}")
+        finally:
+            mod.chmod(0o755)
 
     def test_run_records_the_project_of_every_worktree_of_a_repository(self):
         self.init_repo({"hello.txt": "hello\n"})
