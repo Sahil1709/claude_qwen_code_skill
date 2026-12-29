@@ -199,9 +199,19 @@ def excluded(task):
     return [*task["links"], CHECK_DIR, *([EFFORT_FILE] if task.get("effort") else [])]
 
 
+def effort_file(worktree):
+    """Where the effort is set. Refuses when a symlink is in the way, from --link or from
+    the repository, since writing would then change the original file."""
+    f = worktree / EFFORT_FILE
+    if f.resolve() != worktree.resolve() / EFFORT_FILE:
+        die(f"cannot set the effort: {EFFORT_FILE} is reached through a link, so this would "
+            "change the original file; leave out --effort or the link")
+    return f
+
+
 def write_effort(td, task):
     """Set how hard the model thinks, for this task only, on top of the project's settings."""
-    f = td / "worktree" / EFFORT_FILE
+    f = effort_file(td / "worktree")
     try:
         s = json.loads(git(td / "worktree", "show", f"{task['base']}:{EFFORT_FILE}",
                            check=False) or "{}")
@@ -767,6 +777,11 @@ def cmd_run(a, repo):
     saved = lambda key: [p for p in profile[key] if (repo / p).exists()]
     plain = lambda paths: list(dict.fromkeys(Path(p).as_posix() for p in paths))
     links, copies = plain(a.link + saved("links")), plain(a.copy + saved("copies"))
+    if a.effort:  # refuse now, before anything is made; effort_file is the backstop
+        for link in links:
+            if Path(EFFORT_FILE).is_relative_to(link):
+                die(f"--effort can't be used while {link} is linked, because it would change "
+                    f"your own {EFFORT_FILE}; leave out one of them")
     td.mkdir(parents=True)
     remember_project(td, repo)
     base = snapshot_commit(repo, td / "index.tmp")
@@ -841,6 +856,8 @@ def cmd_resume(a, repo):
         task["allow"] = list(dict.fromkeys(task["allow"] + a.allow))
     task["minutes"] = a.minutes or task["minutes"]
     task["effort"] = a.effort or task.get("effort")
+    if task["effort"]:
+        effort_file(td / "worktree")  # refuse before the saved task changes
     if a.max_reading is not None:
         task["max_reading"] = a.max_reading
     task["max_reply"] = a.max_reply or task.get("max_reply", MAX_REPLY)

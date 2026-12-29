@@ -648,6 +648,76 @@ class QwenTaskE2ETest(Base):
         self.assertIn("edited by worker", patch)
         self.assertNotIn("[id]", patch)
 
+    def repo_with_own_settings(self):
+        """A repository whose ignored .qwen/settings.json is the user's own; returns that file."""
+        self.init_repo({"hello.txt": "hello\n", ".gitignore": ".qwen\n"})
+        mine = self.repo / ".qwen" / "settings.json"
+        mine.parent.mkdir()
+        mine.write_text('{"mine": 1}')
+        return mine
+
+    def assert_effort_refused(self, p, name, log, mine):
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("--effort can't be used while", p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertEqual(mine.read_text(), '{"mine": 1}', "the user's settings were changed")
+        self.assertEqual(list(self.home.glob(f"*/{name}")), [], "something was made")
+        self.assertFalse(log.exists(), "the worker was started")
+
+    def test_effort_with_linked_settings_is_refused_before_anything_is_made(self):
+        mine = self.repo_with_own_settings()
+        for i, link in enumerate((".qwen", ".qwen/", ".qwen/settings.json")):
+            with self.subTest(link=link):
+                name, log = f"el{i}", self.tmp / f"el{i}.log"
+                p = self.task("run", "--name", name, "--brief", self.brief(),
+                              "--link", link, "--effort", "high", FAKE_LOG=log)
+                self.assert_effort_refused(p, name, log, mine)
+
+    def test_effort_with_a_saved_link_to_the_settings_is_refused(self):
+        mine = self.repo_with_own_settings()
+        p = self.task("setup", "--link", ".qwen")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        log = self.tmp / "es.log"
+        p = self.task("run", "--name", "es", "--brief", self.brief(), "--effort", "high",
+                      FAKE_LOG=log)
+        self.assert_effort_refused(p, "es", log, mine)
+
+    def test_resume_with_effort_on_linked_settings_is_refused(self):
+        mine = self.repo_with_own_settings()
+        # The link alone is fine; only writing the effort through it is not.
+        p = self.task("run", "--name", "er", "--brief", self.brief(), "--link", ".qwen",
+                      FAKE_EDIT="hello.txt")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        saved = self.task_path("er") / "task.json"
+        before = saved.read_text()
+
+        p = self.task("resume", "er", "--brief", self.brief(), "--effort", "high")
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("reached through a link", p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertEqual(mine.read_text(), '{"mine": 1}', "the user's settings were changed")
+        self.assertEqual(saved.read_text(), before, "the refused resume changed the task")
+
+    def test_effort_does_not_write_through_a_tracked_symlink(self):
+        outside = self.tmp / "outside" / "settings.json"
+        outside.parent.mkdir()
+        outside.write_text('{"mine": 1}')
+        self.init_repo({"hello.txt": "hello\n"})
+        (self.repo / ".qwen").symlink_to(outside.parent)
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-q", "-m", "link the settings")
+        log = self.tmp / "et.log"
+        p = self.task("run", "--name", "et", "--brief", self.brief(), "--effort", "high",
+                      FAKE_LOG=log)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("reached through a link", p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertEqual(outside.read_text(), '{"mine": 1}', "the linked file was changed")
+        self.assertFalse(log.exists(), "the worker was started")
+
+        p = self.task("clean", "et")
+        self.assertEqual(p.returncode, 0, p.stderr)
+
     def test_run_records_the_project_of_every_worktree_of_a_repository(self):
         self.init_repo({"hello.txt": "hello\n"})
         # An entry from before this run must survive it.
