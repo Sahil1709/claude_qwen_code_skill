@@ -212,13 +212,22 @@ def write_effort(td, task):
     f.write_text(json.dumps(s, indent=2))
 
 
+def leave_out(path):
+    """Pathspecs that keep a path, and what is in it, out of `git add`.
+
+    They are patterns because git add fails when a path named literally is also in
+    .gitignore. The backslashes make one that still matches only this name."""
+    p = re.sub(r"[^/]", r"\\\g<0>", Path(path).as_posix())
+    return [f":(exclude,glob){p}", f":(exclude,glob){p}/**"]
+
+
 def snapshot_tree(cwd, index_file, exclude=()):
     """Write the working tree to a git tree without touching the real index."""
     env = {"GIT_INDEX_FILE": str(index_file)}
     index_file.unlink(missing_ok=True)
     if git(cwd, "rev-parse", "-q", "--verify", "HEAD", check=False):
         git(cwd, "read-tree", "HEAD", env=env)
-    git(cwd, "add", "-A", "--", ".", *[f":(exclude){p}" for p in exclude],
+    git(cwd, "add", "-A", "--", ".", *[s for p in exclude for s in leave_out(p)],
         *[f":(exclude,glob){p}" for p in JUNK], env=env)
     tree = git(cwd, "write-tree", env=env).decode().strip()
     index_file.unlink(missing_ok=True)
@@ -754,8 +763,10 @@ def cmd_run(a, repo):
     if unknown := set(a.expect_fail) - set(checks):
         die(f"--expect-fail: no such check: {', '.join(sorted(unknown))}")
     # A saved path can be missing in this particular checkout; that only costs speed.
-    links = list(dict.fromkeys(a.link + [p for p in profile["links"] if (repo / p).exists()]))
-    copies = list(dict.fromkeys(a.copy + [p for p in profile["copies"] if (repo / p).exists()]))
+    # as_posix drops a trailing slash, which would spoil the rules against editing links.
+    saved = lambda key: [p for p in profile[key] if (repo / p).exists()]
+    plain = lambda paths: list(dict.fromkeys(Path(p).as_posix() for p in paths))
+    links, copies = plain(a.link + saved("links")), plain(a.copy + saved("copies"))
     td.mkdir(parents=True)
     remember_project(td, repo)
     base = snapshot_commit(repo, td / "index.tmp")
