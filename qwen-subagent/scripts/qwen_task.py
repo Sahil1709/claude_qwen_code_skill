@@ -225,9 +225,15 @@ def write_effort(td, task):
 def leave_out(path):
     """Pathspecs that keep a path, and what is in it, out of `git add`.
 
-    They are patterns because git add fails when a path named literally is also in
-    .gitignore. The backslashes make one that still matches only this name."""
-    p = re.sub(r"[^/]", r"\\\g<0>", Path(path).as_posix())
+    They start with a wildcard because git add fails when a path named literally, or a
+    folder it is in, is also in .gitignore. Brackets match one character without the
+    backslashes that git on Windows would read as slashes. A bracket there matches one
+    byte, so a first letter such as an accented one needs several."""
+    def one(c):  # "!" and "^" can't come first in brackets; no name has a slash to match
+        return {"!": "[/!]", "^": "[/^]", "\\": r"[\\]"}.get(c, f"[{c}]")
+    name = Path(path).as_posix()
+    p = one(name[0]) * len(os.fsencode(name[0]))
+    p += re.sub(r"[*?\[\\]", lambda m: one(m[0]), name[1:])
     return [f":(exclude,glob){p}", f":(exclude,glob){p}/**"]
 
 
