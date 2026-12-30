@@ -232,5 +232,42 @@ class CopyIn(Base):
         self.assertEqual(stat.S_IMODE(mine.stat().st_mode), 0o555)
 
 
+class LeaveOut(Base):
+    """The patterns that keep links out of `git add`, whatever the link is called."""
+
+    # A link, the .gitignore line that covers it, and a similar name that must stay in.
+    NAMES = [("vendor", "vendor", "vendors"), (".qwen-task", ".qwen-task", "xqwen-task"),
+             ("deps/vendor", "deps", "dep/vendor"), ("app/[id]/nm", "app/[[]id]", "app/i/nm"),
+             ("[id]", "[[]id]", "i"), ("a*b?", "a[*]b[?]", "axbx"), ("*", "[*]", "x"),
+             ("!old", "\\!old", "old"), ("^new", "\\^new", "new"),
+             ("]x", "\\]x", "x"), ("my libs", "my libs", "my-libs"),
+             ("\u00e9t\u00e9", "\u00e9t\u00e9", "ete"),
+             ("\u65e5\u672c/lib", "\u65e5\u672c", "\u65e5/lib")]
+
+    def staged(self, link, other, ignore):
+        repo = Path(tempfile.mkdtemp(dir=self.tmp))
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / ".git" / "info" / "exclude").write_text(ignore + "\n", encoding="utf-8")
+        for folder in (link, other):
+            (repo / folder).mkdir(parents=True)
+            (repo / folder / "f").write_text("x")
+        tree = qt.snapshot_tree(repo, repo / ".git" / "index.tmp", [link])
+        out = subprocess.run(["git", "ls-tree", "-rz", "--name-only", tree], cwd=repo,
+                             check=True, capture_output=True).stdout
+        return [os.fsdecode(name) for name in out.split(b"\0") if name]
+
+    def test_leaves_out_the_link_and_nothing_else(self):
+        names = self.NAMES + [("a\\b", "a\\\\b", "ab"), ("\\b", "\\\\b", "b")]
+        for link, line, other in names:
+            for ignore in ("", line):
+                with self.subTest(link=link, ignore=ignore):
+                    self.assertEqual(self.staged(link, other, ignore), [other + "/f"])
+
+    def test_patterns_have_no_backslash_since_windows_reads_it_as_a_slash(self):
+        for link, _line, _other in self.NAMES:
+            with self.subTest(link=link):
+                self.assertNotIn("\\", "".join(qt.leave_out(link)))
+
+
 if __name__ == "__main__":
     unittest.main()
