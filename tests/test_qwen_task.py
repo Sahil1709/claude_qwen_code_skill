@@ -919,6 +919,40 @@ class QwenTaskE2ETest(Base):
         self.assertIn("checks fail already", p.stderr)
         self.assertTrue((shared / "pkg").is_symlink())
 
+    @unittest.skipIf(os.name == "nt", "a tracked symlink needs Developer Mode on Windows")
+    def test_clean_keeps_a_link_that_was_there_before_the_task(self):
+        # As above, but the task finishes, so clean is what must leave the link alone.
+        shared = self.tmp / "shared"
+        (shared / "real").mkdir(parents=True)
+        (shared / "pkg").symlink_to(shared / "real")
+        self.init_repo({"a.txt": "a\n"})
+        (self.repo / "vendor").symlink_to(shared)
+        self.git(self.repo, "add", "vendor")
+        self.git(self.repo, "commit", "-q", "-m", "vendor")
+        p = self.task("run", "--name", "uc", "--brief", self.brief(), "--link", "vendor/pkg")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(json.loads((self.task_path("uc") / "task.json").read_text())
+                         ["made_links"], [])
+        p = self.task("clean", "uc")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIsNone(self.task_path("uc"))
+        self.assertTrue((shared / "pkg").is_symlink())
+
+    def test_a_linked_task_from_before_made_links_can_be_cleaned(self):
+        self.init_repo({"a.txt": "a\n", ".gitignore": "deps\n"})
+        (self.repo / "deps").mkdir()
+        (self.repo / "deps" / "f").write_text("mine")
+        p = self.task("run", "--name", "old", "--brief", self.brief(), "--link", "deps")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        f = self.task_path("old") / "task.json"
+        task = json.loads(f.read_text())
+        del task["made_links"]
+        f.write_text(json.dumps(task))
+        p = self.task("clean", "old")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIsNone(self.task_path("old"))
+        self.assertEqual((self.repo / "deps" / "f").read_text(), "mine")
+
     def test_check_scripts_have_unix_line_endings(self):
         self.init_repo({"a.txt": "a\n"})
         p = self.task("run", "--name", "le", "--brief", self.brief(), "--check", "ok=true")

@@ -283,7 +283,8 @@ def link_in(dst, target):
 
 def is_junction(path):
     try:
-        return getattr(os.lstat(path), "st_reparse_tag", 0) == stat.IO_REPARSE_TAG_MOUNT_POINT
+        # The number, since stat.IO_REPARSE_TAG_MOUNT_POINT exists only on Windows.
+        return getattr(os.lstat(path), "st_reparse_tag", 0) == 0xA0000003
     except OSError:
         return False
 
@@ -395,15 +396,30 @@ def project_of(repo):
 
 def remember_project(td, repo):
     """Which project a task folder's group belongs to, so qwen_stats can group tasks."""
-    try:
-        known = json.loads((HOME / "projects.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        known = {}
+    known = read_projects()
+    if known is None:  # unreadable, so writing would lose the other names; stats only
+        return
     known[td.parent.name] = project_of(repo)
     HOME.mkdir(parents=True, exist_ok=True)
     tmp = HOME / f"projects.{os.getpid()}.tmp"
     tmp.write_text(json.dumps(known), encoding="utf-8")
     replace(tmp, HOME / "projects.json")
+
+
+def read_projects():
+    """projects.json, {} when there is none (or it isn't JSON, so it is rewritten whole),
+    or None when it can't be read. A refusal is retried, since Windows refuses a read
+    while another process replaces the file."""
+    for _attempt in range(100):
+        try:
+            return json.loads((HOME / "projects.json").read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return {}
+        except PermissionError:
+            time.sleep(0.02)
+        except OSError:
+            return None
+    return None
 
 
 def replace(tmp, dst):
@@ -1229,9 +1245,11 @@ def cmd_stop(a, repo):
         die("the task is not running")
     if not alive(task["pid"]):
         # Its qwen_task.py was killed before it could record that. On Windows the job
-        # object ended the worker with it.
-        die("the task's own process had already ended, so there was nothing to stop; its "
-            "worktree is kept, so you can report, resume or clean")
+        # object ended the worker with it; elsewhere the worker runs on, on its own.
+        die("the task's own process had already ended, so it can't be stopped from here; "
+            + ("its worker ended with it. " if WINDOWS else
+               "its worker may still be running, until its time limit ends it. ")
+            + "The worktree is kept, so you can report, resume or clean")
     if WINDOWS:
         # A signal there would end the script at once, leaving the worker running and
         # the task unrecorded. Instead the script sees this file and stops in turn.
@@ -1264,10 +1282,7 @@ def work_stats(td, task):
 
 def record_work(td, task, result):
     """One line per cleaned task in work.jsonl, so qwen_stats can say what became of it."""
-    try:
-        known = json.loads((HOME / "projects.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        known = {}
+    known = read_projects() or {}
     repo = Path(task["repo"])
     project = known.get(td.parent.name) or (project_of(repo) if repo.exists() else None)
     files, added, removed = work_stats(td, task)
@@ -1284,10 +1299,12 @@ def cmd_clean(a, repo):
     if task["state"] == "running" and alive(task["pid"]):
         die("the task is still running")
     record_work(td, task, a.result)
-    # A task from before made_links was kept: its junctions were made by link_in, since
-    # git never makes one; its symlinks may be the user's, and nothing follows them.
-    made = task.get("made_links") or [p for p in task["links"]
-                                      if is_junction(td / "worktree" / p)]
+    made = task.get("made_links")
+    if made is None:
+        # A task from before made_links was kept: its junctions were made by link_in,
+        # since git never makes one; its symlinks may be the user's, and nothing follows
+        # them. An empty list is no guess: run made no links.
+        made = [p for p in task["links"] if is_junction(td / "worktree" / p)]
     remove_task(repo, td, made)
     print(f"removed {td}")
 
