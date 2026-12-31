@@ -49,6 +49,13 @@ def metrics(processing=0, prompt=100, predicted=50):
             f"llamacpp:prompt_tokens_total {prompt}\nllamacpp:tokens_predicted_total {predicted}\n")
 
 
+ON_THE_MACHINE = unittest.skipIf(
+    os.name == "nt", "these scripts run on the Linux GPU machine, never on Windows, and the "
+    "tests confine them to fake commands through PATH, which Git Bash does not honour the "
+    "same way: a real shutdown could be reached. Run them on Linux.")
+
+
+@ON_THE_MACHINE
 @unittest.skipUnless(shutil.which("timeout"),
                      "needs GNU timeout, as on the Linux machine the timer runs on "
                      "(on macOS: brew install coreutils)")
@@ -152,6 +159,7 @@ class Watchdog(unittest.TestCase):
         self.assertTrue(self.tick(NOW + 10 * MINUTE, served=metrics(processing=1))[0])
 
 
+@ON_THE_MACHINE
 class Startup(unittest.TestCase):
     """The machine's whole startup script, with its absolute paths moved under a temp directory."""
 

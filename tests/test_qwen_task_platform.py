@@ -1,9 +1,10 @@
-"""Tests for the parts of qwen_task.py that differ between Linux and macOS.
+"""Tests for the parts of qwen_task.py that differ between Linux, macOS and Windows.
 
 They import the script and flip its HAS_PROC and IS_MAC flags, so the macOS branches
 (asking `ps` instead of /proc, copying with `cp -c`) run on Linux too. Fake `ps` and
 `cp` programs, put first on PATH, play the failures: a sandbox that refuses `ps`, and a
-clone that fails partway and leaves read-only folders behind.
+clone that fails partway and leaves read-only folders behind. Those are POSIX shell
+scripts, so on Windows its own classes test its branches instead.
 """
 import importlib.util
 import os
@@ -26,6 +27,9 @@ qt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(qt)
 
 REAL_CP = shutil.which("cp")
+WINDOWS = os.name == "nt"
+POSIX_ONLY = unittest.skipIf(WINDOWS, "fakes POSIX programs with shell scripts; "
+                                      "the Windows classes below cover Windows")
 
 
 def make_writable(path):
@@ -44,7 +48,7 @@ class Base(unittest.TestCase):
 
     def tearDown(self):
         make_writable(self.tmp)
-        shutil.rmtree(self.tmp)
+        qt.remove_path(self.tmp)  # also read-only files, which Windows won't delete
 
     def fake(self, name, script):
         f = self.bin / name
@@ -56,6 +60,7 @@ class Base(unittest.TestCase):
         return mock.patch.dict(os.environ, {"PATH": path})
 
 
+@POSIX_ONLY
 class AliveWithoutProc(Base):
     """alive() as on macOS: no /proc, so it asks ps, or the kernel when ps can't run."""
 
@@ -130,6 +135,7 @@ class AliveWithoutProc(Base):
             self.assertTrue(qt.alive(12345))
 
 
+@POSIX_ONLY
 class KillGroup(Base):
     def test_group_that_is_gone_is_ignored(self):
         p = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
@@ -148,6 +154,7 @@ class KillGroup(Base):
         self.assertEqual(p.wait(10), -signal.SIGKILL)
 
 
+@POSIX_ONLY
 class CopyIn(Base):
     """copy_in(): the --copy step, on both platforms."""
 
@@ -258,6 +265,8 @@ class LeaveOut(Base):
 
     def test_leaves_out_the_link_and_nothing_else(self):
         names = self.NAMES + [("a\\b", "a\\\\b", "ab"), ("\\b", "\\\\b", "b")]
+        if WINDOWS:  # names Windows can't give a file: \ is a slash there, * and ? are refused
+            names = [n for n in names if not set(n[0] + n[2]) & set('\\*?')]
         for link, line, other in names:
             for ignore in ("", line):
                 with self.subTest(link=link, ignore=ignore):
@@ -267,6 +276,111 @@ class LeaveOut(Base):
         for link, _line, _other in self.NAMES:
             with self.subTest(link=link):
                 self.assertNotIn("\\", "".join(qt.leave_out(link)))
+
+
+class Wait(Base):
+    def test_time_asleep_does_not_count_towards_the_limit(self):
+        # The wall clock jumps an hour at every look, as after a laptop sleeps.
+        real, jumps = time.time, iter(range(10**6))
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1.5)"])
+        with mock.patch.object(qt.time, "time", lambda: real() + 3600 * next(jumps)):
+            self.assertEqual(qt.wait(p, self.tmp, 60), 0)
+
+    def test_a_stop_request_ends_the_wait(self):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        (self.tmp / qt.STOP_FILE).write_text("")
+        with self.assertRaises(KeyboardInterrupt):
+            qt.wait(p, self.tmp, 60)
+
+
+@unittest.skipUnless(WINDOWS, "Windows only")
+class WindowsKillGroup(Base):
+    """kill_group() on Windows ends what taskkill's tree misses: orphans."""
+
+    def grandchild(self, cmd):
+        """Start cmd with start(); it starts a sleeping Python and writes its pid."""
+        pidfile = self.tmp / "pid"
+        p = qt.start(cmd(pidfile), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 30
+        while not (pidfile.exists() and pidfile.read_text().strip()):
+            self.assertLess(time.time(), deadline, "the grandchild never started")
+            time.sleep(0.05)
+        return p, int(pidfile.read_text())
+
+    def sleeper(self, pidfile):
+        return ("import os, time; open(%r, 'w').write(str(os.getpid())); time.sleep(60)"
+                % pidfile.as_posix())  # no backslashes, for bash's double quotes
+
+    def assert_ends(self, pid):
+        deadline = time.time() + 10
+        while qt.windows_alive(pid):
+            self.assertLess(time.time(), deadline, f"process {pid} was left running")
+            time.sleep(0.1)
+
+    def test_a_grandchild_whose_parent_has_exited_is_ended(self):
+        # The child starts the grandchild and exits, so no tree leads to it any more.
+        def cmd(pidfile):
+            return [sys.executable, "-c",
+                    "import subprocess, sys; subprocess.Popen([sys.executable, '-c', %r])"
+                    % self.sleeper(pidfile)]
+        p, pid = self.grandchild(cmd)
+        p.wait(30)
+        qt.kill_group(p.pid, qt.KILL)
+        self.assert_ends(pid)
+
+    def test_a_check_through_git_bash_leaves_nothing_behind(self):
+        # As `npm test` does: Git Bash starts a program in the background and waits.
+        def cmd(pidfile):
+            py = Path(sys.executable).as_posix()
+            return [str(qt.git_bash()), "-c", f"'{py}' -c \"{self.sleeper(pidfile)}\" & wait"]
+        p, pid = self.grandchild(cmd)
+        qt.kill_group(p.pid, qt.KILL)
+        p.wait(30)
+        self.assert_ends(pid)
+
+
+@unittest.skipUnless(WINDOWS, "Windows only")
+class WindowsCopyIn(Base):
+    """copy_in() on Windows, where copytree can fail partway."""
+
+    def setUp(self):
+        super().setUp()
+        self.src = self.tmp / "repo" / "cache"
+        (self.src / "pkg").mkdir(parents=True)
+        (self.src / "a.txt").write_text("a")
+        (self.src / "pkg" / "b.txt").write_text("b")
+        (self.src / "pkg" / "b.txt").chmod(stat.S_IREAD)  # read-only, which rmtree refuses
+        self.dst = self.tmp / "worktree" / "cache"
+        self.dst.parent.mkdir()
+
+
+    def copy(self):
+        err = StringIO()
+        with redirect_stderr(err):
+            qt.copy_in(self.src, self.dst)
+        return err.getvalue()
+
+    def test_copies_the_tree_and_remove_path_deletes_read_only_files(self):
+        self.assertEqual(self.copy(), "")
+        self.assertEqual((self.dst / "pkg" / "b.txt").read_text(), "b")
+        qt.remove_path(self.dst)
+        self.assertFalse(self.dst.exists())
+
+    def test_a_locked_file_leaves_the_cache_out_with_a_warning(self):
+        import msvcrt
+        locked = self.src / "z-locked.txt"  # copied last, after part of the tree
+        locked.write_text("locked")
+        with open(locked, "r+") as f:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            try:
+                err = self.copy()
+            finally:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        self.assertIn("could not copy", err)
+        self.assertFalse(self.dst.exists())
 
 
 if __name__ == "__main__":
